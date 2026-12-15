@@ -11,9 +11,10 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from msu_sarov import diff, exams
-from msu_sarov.bot import Buttons, paginate, revision
+from msu_sarov.bot import Buttons, revision
 from msu_sarov.catalog import choices
-from msu_sarov.delivery import Outcome, claim, complete, recover, text_length
+from msu_sarov.delivery import Outcome, claim, complete, recover
+from msu_sarov.presentation import bold, paginate_blocks
 from msu_sarov.model import Group, InvalidSource, MOSCOW, Term
 from msu_sarov.source import collect, decode_json, discover, validate_day
 from msu_sarov.store import Stale, Store
@@ -289,9 +290,9 @@ class Integration(unittest.TestCase):
         before = claim(self.store,self.now+22*60+32)
         after = claim(self.store,self.now+22*60+32)
         self.assertEqual((before.uid,after.uid),(1,2))
-        self.assertIn("Было",before.text)
+        self.assertIn("Убрано из вашего расписания",before.text)
         self.assertNotIn("Стало",before.text)
-        self.assertIn("Стало",after.text)
+        self.assertIn("Добавлено в ваше расписание",after.text)
         self.assertNotIn("Было",after.text)
 
     def test_t9_small_loss_large_loss_and_coverage(self):
@@ -428,6 +429,6 @@ class Interface(unittest.TestCase):
         buttons.invalidate(123)
         with self.assertRaises(Stale):
             buttons.access(123,18,data)
-        pages = paginate(["😀"*7000])
-        self.assertEqual("".join(pages),"😀"*7000)
-        self.assertLessEqual(max(map(text_length,pages)),3100)
+        pages = paginate_blocks([bold("😀"*7000)],3100)
+        self.assertEqual("".join(p.html()[3:-4] for p in pages),"😀"*7000)
+        self.assertLessEqual(max(p.size for p in pages),3100)

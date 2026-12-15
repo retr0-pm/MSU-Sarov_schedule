@@ -1,24 +1,25 @@
 from __future__ import annotations
 
-import json
 import logging
 import re
 import secrets
 import time
-from collections import OrderedDict, defaultdict, deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from .catalog import choices
-from .delivery import shorten, text_length
 from .diff import visible
-from .model import InvalidSource, MOSCOW, clock, public_text as safe
+from .model import InvalidSource, MOSCOW, public_text as safe
+from .presentation import (
+    MESSAGE_BUDGET, RULE_LABELS, SEASONS, WEEKDAYS, Rich, bold, date_label,
+    freshness, italic, join, month_label, pair_count, panel, range_label, rich,
+    shorten, timetable_blocks, timetable_page,
+)
 from .source import EXAMS, SCHEDULE, check_url
 from .store import Stale
 
 LOGGER = logging.getLogger(__name__)
-KINDS = {"exam":"Экзамен","credit":"Зачёт","seminar":"Семинар","lecture":"Лекция",
-         "lab":"Лабораторная","practice":"Практическое занятие"}
 CATEGORIES = {"special_seminar":"Спецсеминары","special_course":"Спецкурсы",
               "choices":"Альтернативные занятия","subgroups":"Подгруппы","all":"Все предметы",
               "hidden":"Исключённые"}
@@ -30,9 +31,13 @@ def revision(profile):
 
 @dataclass
 class Screen:
-    text: str
+    text: Rich | str
     buttons: list
     expected: tuple | None = None
+
+    def __post_init__(self):
+        if isinstance(self.text,str):
+            self.text = rich(self.text)
 
 
 @dataclass
@@ -118,165 +123,190 @@ class Screens:
         route,*args = action
         today = datetime.now(MOSCOW).date()
         if route=="privacy":
-            return Screen("Бот хранит идентификатор личного чата, группу, фильтры, согласие и "
-                          "состояние доставки. Сообщения передаются через Telegram. Профиль можно "
-                          "удалить командой /delete. Неактивные профили удаляются через год. "
-                          "Резервные копии хранятся до 7 дней. Контакт оператора · "+self.contact,
-                          [[btn("‹ Назад","home")]],expected)
+            text = panel("🔒 Конфиденциальность",
+                         rich("Бот хранит ID личного чата, группу, фильтры, подписку и статус доставки."),
+                         rich("Сообщения передаются через Telegram. Удалить профиль можно командой /delete."),
+                         italic("Неактивные профили удаляются через год. Резервные копии хранятся до 7 дней."),
+                         rich("Контакт · ",self.contact))
+            return Screen(text,[[btn("‹ Назад","home")]],expected)
         if route in ("course","group","confirm_group") or not profile:
-            groups = await run("available",today.isoformat())
-            if route=="confirm_group":
-                target = next((g for g in groups if g["id"]==args[0]),None)
-                if target:
-                    text = f"Выбрать {target['name']}?"
-                    if profile:
-                        text += " Настройки прежней группы сохранятся, уведомления выключатся."
-                    return Screen(text,[[btn("Подтвердить","edit",("group",target["id"],target["catalog_rev"]),("home",))],
-                                        [btn("‹ Назад","course")]],expected)
-                route = "course"
-            if route=="group":
-                groups = [g for g in groups if g["course"]==args[0]]
-                index = max(0,min(args[1] if len(args)>1 else 0,max(0,(len(groups)-1)//12)))
-                rows = [[btn(g["name"],"confirm_group",g["id"])] for g in groups[index*12:index*12+12]]
-                rows += [self.arrows(index,len(groups),12,lambda p:("group",args[0],p))]
-                return Screen("Выберите группу" if rows[0] else "Нет доступных групп",
-                              rows+[[btn("‹ К курсам","course")]],expected)
-            courses = sorted({g["course"] for g in groups})
-            rows = [[btn(f"{c} курс","group",c,0) for c in courses[i:i+4]] for i in range(0,len(courses),4)]
-            if not rows:
-                rows = [[btn("Обновить экран","course"),("Сайт МГУ",SCHEDULE)]]
-            return Screen(("Здравствуйте! Покажу расписание МГУ в Сарове. Выберите курс." if courses
-                           else "Ещё загружаем группы. Проверьте немного позже."),
-                          rows+[[btn("Какие данные сохраняются","privacy")]],expected)
+            return await self.enrollment(profile,expected,route,args,today)
         if route=="home":
-            return Screen(profile["name"]+" · Расписание\nУведомления "+
-                          ("включены" if profile["notify"] else "выключены")+
-                          ("\nОдно из уведомлений могло не дойти." if profile["uncertain"] else ""),
+            heading = join((bold("📚 Расписание МГУ в Сарове"),
+                            italic(f"{profile['name']} · {profile['course']} курс")))
+            alerts = "🔔 Уведомления включены" if profile["notify"] else "🔕 Уведомления выключены"
+            lines = [heading,italic(alerts)]
+            if profile["uncertain"]:
+                lines.append(italic("Одно из уведомлений могло не дойти."))
+            return Screen(join(lines,"\n\n"),
                           [[btn("Сегодня","day",0,0),btn("Завтра","day",1,0)],
-                           [btn("Неделя","week",0,0),btn("Сессия","exams",0,0)],
-                           [btn("Тонкая настройка","filters")],
+                           [btn("Неделя","week",0,0),btn("🎓 Сессия","exams",0,0)],
+                           [btn("Тонкая настройка","filters"),btn("Оформление","format")],
                            [btn("Уведомления","notify"),btn("Профиль","profile")]],expected)
         if route in ("day","week","exams"):
             return await self.timetable(uid,route,args,today)
         if route in ("filters","category","subject"):
             return await self.filters(uid,route,args,today)
-        if route in ("profile","notify","delete"):
-            if route=="notify":
-                desired = not profile["notify"]
-                return Screen("Уведомления "+("включены" if not desired else "выключены")+
-                              ". Сообщения приходят при изменении вашего расписания. "
-                              "О первой публикации недели бот не рассылает сообщения.",
-                              [[btn("Включить" if desired else "Выключить","edit",
-                                    ("notify",None,desired),("notify",))],[btn("‹ Меню","home")]],expected)
-            if route=="delete":
-                return Screen("Удалить профиль, настройки и ожидающие уведомления?",
-                              [[btn("Удалить профиль","edit",("delete",None,True),("home",))],
-                               [btn("Отмена","profile")]],expected)
-            return Screen(f"{profile['course']} курс · {profile['name']}",
-                          [[btn("Изменить курс и группу","course")],[btn("Конфиденциальность","privacy")],
-                           [btn("Удалить профиль","delete")],[btn("‹ Меню","home")]],expected)
+        if route in ("profile","notify","delete","format"):
+            return self.settings(profile,expected,route)
         if route=="confirm":
-            text,edit,back = args
-            return Screen(text,[[btn("Подтвердить","edit",edit,back)],[("Отмена",back)]],expected)
+            description,edit,back = args
+            return Screen(panel("Подтверждение",rich(description)),
+                          [[btn("Подтвердить","edit",edit,back)],[("‹ Отмена",back)]],expected)
         return await self.open(uid,("home",))
+
+    async def enrollment(self,profile,expected,route,args,today):
+        groups = await self.call("available",today.isoformat())
+        if route=="confirm_group":
+            target = next((g for g in groups if g["id"]==args[0]),None)
+            if target:
+                note = italic("Фильтры прежней группы сохранятся. Уведомления для новой группы будут выключены.") if profile else Rich()
+                return Screen(panel(f"🎓 Выбрать {target['name']}?",note),
+                              [[btn("Подтвердить","edit",("group",target["id"],target["catalog_rev"]),("home",))],
+                               [btn("‹ Назад","group",target["course"],0)]],expected)
+        if route=="group":
+            course = args[0]
+            options = [g for g in groups if g["course"]==course]
+            index = max(0,min(args[1] if len(args)>1 else 0,max(0,(len(options)-1)//12)))
+            options_page = options[index*12:index*12+12]
+            buttons = [btn(g["name"],"confirm_group",g["id"]) for g in options_page]
+            rows = [buttons[i:i+2] for i in range(0,len(buttons),2)]
+            rows.extend([self.arrows(index,len(options),12,lambda p:("group",course,p)),
+                         [btn("‹ К курсам","course")]])
+            description = "Выберите учебную группу" if options else "Список групп пока недоступен."
+            return Screen(panel(f"🎓 {course} курс",italic(description)),rows,expected)
+        courses = sorted({g["course"] for g in groups})
+        rows = [[btn(f"{c} курс","group",c,0) for c in courses[i:i+4]] for i in range(0,len(courses),4)]
+        if courses:
+            text = panel("📚 Расписание МГУ в Сарове",rich("Выберите курс, затем учебную группу."))
+        else:
+            text = panel("📚 Расписание МГУ в Сарове",italic("Расписание ещё загружается. Загляните чуть позже."))
+            rows = [[btn("Проверить снова","course"),("Сайт МГУ",SCHEDULE)]]
+        return Screen(text, rows+[[btn("Конфиденциальность","privacy")]],expected)
+
+    @staticmethod
+    def settings(profile,expected,route):
+        if route=="notify":
+            enabled = bool(profile["notify"])
+            text = panel("🔔 Уведомления",italic("Включены" if enabled else "Выключены"),
+                         rich("Сообщу об изменениях, которые затронули ваши занятия."))
+            return Screen(text,[[btn("Выключить" if enabled else "Включить","edit",
+                                     ("notify",None,not enabled),("notify",))],
+                                [btn("‹ Меню","home")]],expected)
+        if route=="format":
+            current = profile["display_mode"]
+            rows = [[btn(("✓ " if mode==current else "")+label,"edit",("format",None,mode),("format",))]
+                    for mode,label in RULE_LABELS.items()]
+            rows.append([btn("‹ Меню","home")])
+            text = panel("🎛 Оформление",
+                         rich(bold("Компактный")," · соседние пары одной дисциплины собраны в карточку."),
+                         rich(bold("Подробный")," · отдельная карточка для каждой пары."))
+            return Screen(text,rows,expected)
+        if route=="delete":
+            return Screen(panel("Удалить профиль?",rich("Группа, фильтры и настройки будут удалены.")),
+                          [[btn("Удалить профиль","edit",("delete",None,True),("home",))],
+                           [btn("‹ Отмена","profile")]],expected)
+        return Screen(panel("👤 Профиль",bold(profile["name"]),italic(f"{profile['course']} курс")),
+                      [[btn("Изменить курс и группу","course")],[btn("Оформление","format")],
+                       [btn("Конфиденциальность","privacy")],[btn("Удалить профиль","delete")],
+                       [btn("‹ Меню","home")]],expected)
 
     @staticmethod
     def arrows(page,total,size,route):
         row = []
         if page>0:
-            row.append(("‹ Предыдущая",route(page-1)))
+            row.append(("‹ Страница",route(page-1)))
         if (page+1)*size<total:
-            row.append(("Следующая ›",route(page+1)))
+            row.append(("Страница ›",route(page+1)))
         return row
 
     async def timetable(self,uid,route,args,today):
-        offset,page = args
+        anchor,page = args
         monday = today-timedelta(days=today.weekday())
-        if route=="week":
-            lo = monday+timedelta(days=7*offset)
-            hi = lo+timedelta(days=6)
-        elif route=="exams":
+        session = route=="exams"
+        if session:
             lo,hi = today,today+timedelta(days=120)
+        elif route=="week":
+            lo = date.fromisoformat(anchor) if isinstance(anchor,str) else monday+timedelta(weeks=anchor)
+            hi = lo+timedelta(days=6)
         else:
-            lo = hi = today+timedelta(days=offset)
-        profile, events, counts, coverage = await self.call("view",uid,lo.isoformat(),hi.isoformat(),route=="exams")
-        by_day = defaultdict(list)
-        for event in events:
-            by_day[event["day"]].append(event)
-        catalog = defaultdict(list)
-        for row in coverage:
-            catalog[row["day"]].append(row)
-        descriptions = []
-        title = profile["name"]+" · "+("Сессия" if route=="exams" else lo.strftime("%d.%m.%Y")+
-                                      (("–"+hi.strftime("%d.%m")) if hi!=lo else ""))
-        if route=="exams":
-            descriptions.append("Проверяйте сведения о сессии по официальной ведомости.")
-            days = sorted(by_day)
-        else:
-            days = [(lo+timedelta(days=i)).isoformat() for i in range((hi-lo).days+1)]
+            lo = hi = date.fromisoformat(anchor) if isinstance(anchor,str) else today+timedelta(days=anchor)
+        profile,events,counts,coverage = await self.call("view",uid,lo.isoformat(),hi.isoformat(),session)
+        visible_days = {e["day"] for e in events}
+        api_days = {r["day"] for r in coverage if r["source"]=="api"}
+        days = sorted(visible_days|set(counts)) if session else [
+            (lo+timedelta(days=n)).isoformat() for n in range((hi-lo).days+1)]
+        states = {}
         for day in days:
-            data = by_day[day]
-            metadata = catalog[day]
-            if not data:
-                if counts[day]:
-                    status = f"Скрыто фильтрами · {counts[day]}"
-                elif any(c["source"]=="api" for c in metadata):
-                    status = "В расписании занятий записей нет"
-                elif self.status.get((profile["course"],day))=="unpublished":
-                    status = "Расписание ещё не опубликовано"
-                else:
-                    status = "Нет проверенных данных"
-                descriptions.append(day[8:]+"."+day[5:7]+" · "+status)
+            if day in visible_days:
                 continue
-            descriptions.append(day[8:]+"."+day[5:7]+f" · занятий {len(data)}")
-            for event in data:
-                start,end = event["start_min"],event["end_min"]
-                timing = "Уточните время" if start is None else clock(start)+("–"+clock(end) if end else "")
-                details = " · ".join(filter(None,(KINDS.get(event["kind"],""),event["room"],
-                    event["subgroup"],"Онлайн" if event["mode"]=="online" else
-                    "В том числе онлайн" if event["mode"]=="mixed" else "",
-                    "Ведомость" if event["source"]=="exam" else "")))
-                descriptions.append(safe("\n".join(filter(None,(timing+" · "+event["title"], details,
-                                                               event["teacher_text"],event["notes"])))))
-        if not descriptions:
-            descriptions.append("Нет проверенных записей")
-        for source,label in (("api","Занятия"),("exam","Ведомость")):
-            rows = [r for r in coverage if r["source"]==source]
-            stamps = [r["checked_at"] for r in rows if r["checked_at"] is not None]
-            if stamps:
-                stamp = min(stamps)
-                stale = (time.time()-stamp>7200 if source=="api" else time.time()-stamp>100800) or any(
-                    r["status"]!="ok" for r in rows)
-                descriptions.append(label+" · проверено "+datetime.fromtimestamp(stamp,MOSCOW).strftime(
-                    "%d.%m в %H:%M МСК")+(" · данные могут устареть" if stale else ""))
-        pages = paginate(descriptions)
-        index = min(max(0,page),len(pages)-1)
-        title += f" · {index+1}/{len(pages)}" if len(pages)>1 else ""
-        rows = [self.arrows(index,len(pages),1,lambda n:(route,offset,n))]
+            if counts[day]:
+                states[day] = "Занятия скрыты вашими фильтрами."
+            elif day in api_days:
+                states[day] = "Пар нет."
+            elif self.status.get((profile["course"],day))=="unpublished":
+                states[day] = "Расписание ещё не опубликовано."
+            else:
+                states[day] = "Расписание на эту дату недоступно."
+
+        documents = await self.call("exam_documents",profile["gid"],lo.isoformat(),hi.isoformat()) if session else []
+        if session:
+            seasons = {d["scope"].split(":",1)[0] for d in documents}
+            title = SEASONS.get(next(iter(seasons)),"Сессия") if len(seasons)==1 else "Сессия"
+            months = sorted({date.fromisoformat(day).replace(day=1) for day in days})
+            term = month_label(months[0]) if months else ""
+            if len(months)>1:
+                term += " — "+month_label(months[-1])
+            heading = bold("🎓 "+title)
+            subtitle = " · ".join(filter(None,(profile["name"],term)))
+        else:
+            heading = bold(f"📅 {range_label(lo,hi)}" if route=="week" else
+                           f"📅 {WEEKDAYS[lo.weekday()]}, {date_label(lo)}")
+            pairs = len({(e["day"],e["slot"]) for e in events if
+                         e["slot"] is not None and e["family"]!="notice"})
+            subtitle = profile["name"] + (f" · {pair_count(pairs)}" if pairs else "")
+        blocks = timetable_blocks(events,days,states,profile["display_mode"]=="compact",
+                                  route!="day",session)
+        if session and not blocks:
+            blocks.append(italic("На ближайшие даты сведений о сессии пока нет."))
+        now = datetime.now(MOSCOW)
+        footer = freshness(coverage,now,session)
+        if session:
+            footer = join((italic("ℹ️ Сверяйте даты и время с официальной ведомостью."),footer))
+        text,index,total = timetable_page(join((heading,italic(subtitle))),blocks,footer,page)
+        selected = lo.isoformat() if not session else 0
+        rows = [self.arrows(index,total,1,lambda n:(route,selected,n))]
         if route=="week":
-            rows += [[button for button in (btn("‹ Неделя","week",offset-1,0) if offset>-1 else None,
-                                            btn("Текущая","week",0,0),
-                                            btn("Неделя ›","week",offset+1,0) if offset<4 else None) if button],
-                     [btn(day,( "day"),(lo+timedelta(days=i)-today).days,0)
-                      for i,day in enumerate(("Пн","Вт","Ср","Чт","Пт","Сб","Вс"))]]
+            nav = []
+            if lo>monday-timedelta(days=7):
+                nav.append(btn("‹ Неделя","week",(lo-timedelta(days=7)).isoformat(),0))
+            if lo!=monday:
+                nav.append(btn("Текущая","week",0,0))
+            if lo<monday+timedelta(weeks=4):
+                nav.append(btn("Неделя ›","week",(lo+timedelta(days=7)).isoformat(),0))
+            rows += [nav,[btn(day,"day",days[n],0) for n,day in enumerate(("Пн","Вт","Ср","Чт","Пт","Сб","Вс"))]]
         elif route=="day":
-            rows.append([button for button in (btn("‹ День","day",offset-1,0) if offset>-14 else None,
-                                               btn("Неделя","week",(lo-monday).days//7,0),
-                                               btn("День ›","day",offset+1,0) if offset<34 else None) if button])
-        links = set()
-        for event in events:
-            if event["source"]!="exam":
-                continue
-            url = json.loads(event["raw_json"]).get("document")
-            if url:
+            nav = []
+            if lo>today-timedelta(days=14):
+                nav.append(btn("‹ День","day",(lo-timedelta(days=1)).isoformat(),0))
+            nav.append(btn("Неделя","week",(lo-timedelta(days=lo.weekday())).isoformat(),0))
+            if lo<today+timedelta(days=34):
+                nav.append(btn("День ›","day",(lo+timedelta(days=1)).isoformat(),0))
+            rows.append(nav)
+        links = []
+        for record in documents:
+            if record["url"]:
                 try:
-                    links.add(check_url(url,pdf=True))
+                    url = check_url(record["url"],pdf=True)
                 except InvalidSource:
                     continue
-        rows.extend([(f"Ведомость PDF · {index}",url)] for index,url in enumerate(sorted(links)[:2],1))
-        rows += [[("Сайт МГУ",EXAMS if route=="exams" else SCHEDULE),btn("Исключённые","category","hidden",0)],
-                 [btn("‹ Меню","home")]]
-        return Screen(title+"\n\n"+pages[index],rows,revision(profile))
+                if url not in links:
+                    links.append(url)
+        for i,url in enumerate(links[:4],1):
+            rows.append([("📄 Открыть PDF" if len(links)==1 else f"📄 Ведомость {i} (PDF)",url)])
+        rows.append([("Сайт МГУ",EXAMS if session else SCHEDULE),btn("Исключённые","category","hidden",0)])
+        rows.append([btn("‹ Меню","home")])
+        return Screen(text,rows,revision(profile))
 
     async def filters(self,uid,route,args,today):
         profile,events,variants,rules = await self.call("catalog",uid,today.isoformat())
@@ -287,21 +317,23 @@ class Screens:
         evidence = {}
         for pair,(explanation,day) in options.items():
             for vid in pair:
-                evidence.setdefault(vid,[]).append(explanation+" · "+day)
+                evidence.setdefault(vid,[]).append(explanation+" · "+date_label(date.fromisoformat(day)))
         visible_set = {v["id"] for v in variants if visible(
             {"variant":v["id"],"subject":v["subject"]},excluded,overrides)}
         if route=="filters":
             rows = [[btn(name,"category",key,0)] for key,name in CATEGORIES.items()]
-            rows += [[btn("Сбросить фильтры","confirm","Сбросить все фильтры этой группы, включая архивные?",
+            rows += [[btn("Сбросить фильтры","confirm","Показать все занятия и удалить исключения этой группы?",
                           ("reset",None,True),("filters",))],[btn("‹ Меню","home")]]
-            return Screen("Тонкая настройка · "+profile["name"],rows,expected)
+            text = panel("🎛 Тонкая настройка",italic(profile["name"]),
+                         rich("☑ В расписании   ☐ Скрыто"))
+            return Screen(text,rows,expected)
         if route=="subject":
             subject,page = args
             selected = [v for v in variants if v["subject"]==subject]
             if not selected:
                 raise Stale()
             heading = selected[0]["display"]
-            extra = "\nНовые варианты "+("выключены" if subject in excluded else "включены")
+            extra = italic("Новые варианты скрываются." if subject in excluded else "Новые варианты видны.")
             back = ("category","all",0)
         else:
             cat,page = args
@@ -310,7 +342,7 @@ class Screens:
                 cat=="hidden" and v["id"] not in visible_set or
                 v["id"] in active and (cat=="all" or cat==v["family"] or
                     cat=="choices" and v["id"] in evidence or cat=="subgroups" and v["id"] in subgroups))]
-            heading,extra,back = CATEGORIES[cat],"",("filters",)
+            heading,extra,back = CATEGORIES[cat],italic(profile["name"]),("filters",)
         page = max(0,min(page,max(0,(len(selected)-1)//5)))
         rows = []
         descriptions = []
@@ -318,12 +350,16 @@ class Screens:
             vid = v["id"]
             enabled = vid in visible_set
             label = v["display"] + (" · "+v["label"] if v["label"] else "")
-            descriptions.append(f"{index}. "+shorten(safe(label),460) +
-                                (" · Сейчас нет в расписании" if vid not in active else "") +
-                                (" · "+evidence[vid][0] if route=="category" and args[0]=="choices" else "") +
-                                (" · Исключён предмет" if not enabled and v["subject"] in excluded and
-                                 vid not in overrides else ""))
             flag = "☑" if enabled else "☐"
+            details = []
+            if vid not in active:
+                details.append("Сейчас нет в расписании")
+            if route=="category" and args[0]=="choices":
+                details.append(evidence[vid][0])
+            if not enabled and v["subject"] in excluded and vid not in overrides:
+                details.append("Весь предмет скрыт")
+            descriptions.append(join((rich(f"{flag} {index} · ",bold(shorten(label,480))),
+                                      italic(" · ".join(details)))))
             refresh = (route,*args[:-1],page)
             rows.append([btn(f"{flag} {index} · "+shorten(safe(label),37),"edit",
                              ("branches",(vid,),not enabled),refresh)])
@@ -332,37 +368,22 @@ class Screens:
         rows += [self.arrows(page,len(selected),5,lambda p:(route,*args[:-1],p))]
         local_back = (route,*args[:-1],page)
         if route=="subject":
-            rows += [[btn(name,"confirm",name+"? Настройки отдельных вариантов сбросятся.",
-                          ("subject",subject,value),local_back)] for name,value in
-                      (("Включить предмет целиком",True),("Исключить предмет целиком",False))]
+            rows += [[btn(name,"confirm",question,("subject",subject,value),local_back)]
+                     for name,question,value in (("Показать предмет","Показать все варианты предмета?",True),
+                                                 ("Скрыть предмет","Скрыть все варианты предмета?",False))]
         elif args[0]!="hidden" and selected:
             targets = tuple(v["id"] for v in selected if v["id"] in active)
-            rows += [[btn(name,"confirm",f"{name} · {len(targets)} текущих вариантов? "
-                          "Новые варианты следуют правилам предметов.",
-                          ("branches",targets,value),local_back) for name,value in
-                      (("Включить все",True),("Исключить все",False))]]
+            if targets:
+                rows += [[btn(name,"confirm",f"{name} · {len(targets)} текущих вариантов? "
+                              "Новые варианты следуют правилам предметов.",
+                              ("branches",targets,value),local_back) for name,value in
+                          (("Показать все",True),("Скрыть все",False))]]
         rows.append([("‹ Назад",back)])
-        return Screen(shorten(safe(heading),140)+extra+"\n\n"+("\n".join(descriptions) or
-                      "Нет вариантов в этой категории"),rows,expected)
-
-
-def paginate(cards):
-    pages,buffer = [],""
-    for card in cards or ["Нет проверенных записей"]:
-        while text_length(card)>2950:
-            part = shorten(card,2950)[:-1]
-            if buffer:
-                pages.append(buffer)
-                buffer = ""
-            pages.append(part)
-            card = card[len(part):]
-        if text_length(buffer+"\n\n"+card)>3100:
-            pages.append(buffer)
-            buffer = ""
-        buffer = (buffer+"\n\n"+card).strip()
-    if buffer:
-        pages.append(buffer)
-    return pages or ["Нет проверенных записей"]
+        page_count = (len(selected)+4)//5
+        paging = italic(f"Страница {page+1} из {page_count}") if page_count>1 else Rich()
+        text = panel(shorten(heading,140),extra,paging,
+                     join(descriptions,"\n\n") if descriptions else italic("В этой категории пока ничего нет."))
+        return Screen(text,rows,expected)
 
 
 class Controller:
@@ -378,6 +399,7 @@ class Controller:
 
     async def display(self,uid,screen,query=None):
         from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
+        from telegram.constants import ParseMode
         from telegram.error import BadRequest
         actions = [action for row in screen.buttons for _,action in row if isinstance(action,tuple)]
         nonce = self.buttons.add(uid,actions,screen.expected)
@@ -385,7 +407,8 @@ class Controller:
         keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(safe(label),
             **({"callback_data":f"v1.{nonce}.{next(count)}"} if isinstance(action,tuple) else
                {"url":action})) for label,action in row] for row in screen.buttons if row])
-        kwargs = {"text":shorten(safe(screen.text),3500),"reply_markup":keyboard,
+        kwargs = {"text":screen.text.clip(MESSAGE_BUDGET).html(),"parse_mode":ParseMode.HTML,
+                  "reply_markup":keyboard,
                   "link_preview_options":LinkPreviewOptions(is_disabled=True)}
         if query is not None:
             try:
@@ -437,15 +460,17 @@ class Controller:
                     raise Stale()
                 if action[0]=="edit":
                     if not self.can_write():
-                        return await self.display(uid,Screen("Настройки временно недоступны. Откройте /start позже.",[]))
+                        return await self.display(uid,Screen(panel("Настройки временно недоступны",
+                           italic("Попробуйте чуть позже.")),[[btn("‹ Меню","home")]],expected),query)
                     edit,action = action[1:]
                     changed = await self.screens.call("edit",uid,expected,edit,update.update_id,int(time.time()))
                     self.buttons.invalidate(uid)
                     if changed and edit[0]=="delete":
-                        return await self.display(uid,Screen("Профиль удалён. /start для новой регистрации.",[]),query)
+                        return await self.display(uid,Screen(panel("Профиль удалён",
+                           italic("Нажмите /start, чтобы зарегистрироваться заново.")),[]),query)
                     screen = await self.screens.open(uid,action)
-                    if changed and edit[0]!="group":
-                        screen.text += "\nНастройки сохранены. Ожидающие уведомления сброшены."
+                    if changed and edit[0] not in ("group","format"):
+                        screen.text = join((screen.text,italic("Сохранено")), "\n\n")
                     return await self.display(uid,screen,query)
                 self.buttons.invalidate(uid,query.message.message_id)
             else:
@@ -464,5 +489,5 @@ class Controller:
             return await self.display(uid,await self.screens.open(uid,action),query)
         except (Stale,BadRequest):
             screen = await self.screens.open(uid,("home",))
-            screen.text = "Экран обновился. Проверьте выбор.\n\n"+screen.text
-            return await self.display(uid,screen)
+            screen.text = join((italic("Эта кнопка устарела. Выберите действие в меню."),screen.text),"\n\n")
+            return await self.display(uid,screen,query)

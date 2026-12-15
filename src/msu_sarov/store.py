@@ -42,12 +42,13 @@ class Store:
         self.db.executescript("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; "
                               "PRAGMA busy_timeout=5000; PRAGMA cache_size=-4096;")
         version = self.scalar("PRAGMA user_version")
-        if version > 1:
+        migrations = ("001.sql","002.sql")
+        if version > len(migrations):
             self.db.close()
             raise RuntimeError("unsupported schema version")
-        if not version:
-            migration = Path(__file__).with_name("migrations")/"001.sql"
-            self.db.executescript(migration.read_text(encoding="utf-8"))
+        directory = Path(__file__).with_name("migrations")
+        for filename in migrations[version:]:
+            self.db.executescript((directory/filename).read_text(encoding="utf-8"))
         self.check()
 
     def close(self):
@@ -299,7 +300,7 @@ class Store:
         excluded,overrides = self.rules(uid)
         sql = " WHERE e.gid=? AND e.day BETWEEN ? AND ?"
         if exams:
-            sql += " AND (f.source='exam' OR e.kind IN ('exam','credit'))"
+            sql += " AND (f.source='exam' OR e.kind IN ('exam','credit','consultation'))"
         rows = self.rows(VE+sql+" ORDER BY e.day,e.start_min IS NULL,e.start_min,e.eid",
                          (profile["gid"],lo,hi))
         visible,counts = [],Counter()
@@ -320,6 +321,12 @@ class Store:
             ON h.snap=c.snap JOIN feeds f ON f.id=h.feed WHERE c.gid=? AND c.day BETWEEN ? AND ?""",
                              (profile["gid"],lo,hi))
         return profile,result,counts,coverage
+
+    def exam_documents(self,gid,lo,hi):
+        return self.rows("""SELECT DISTINCT f.scope, json_extract(e.raw_json,'$.document') AS url
+            FROM events e JOIN heads h USING(snap) JOIN feeds f ON f.id=h.feed
+            WHERE e.gid=? AND f.source='exam' AND e.day BETWEEN ? AND ?
+            ORDER BY f.scope,url LIMIT 20""",(gid,lo,hi))
 
     def catalog(self,uid,today):
         user = self.profile(uid)
@@ -359,6 +366,12 @@ class Store:
             elif operation == "delete":
                 self.db.execute("DELETE FROM users WHERE uid=?",(uid,))
                 self.db.execute("DELETE FROM service_state WHERE key='pilot_uid' AND value=?",(uid,))
+                return True
+            elif operation == "format":
+                if value not in ("compact","detailed"):
+                    raise Stale()
+                self.db.execute("UPDATE users SET display_mode=?,touched=? WHERE uid=?",(value,now,uid))
+                # Presentation preferences do not invalidate subscription revisions.
                 return True
             elif operation == "notify":
                 if user["blocked"] and value:

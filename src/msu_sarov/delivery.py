@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from . import diff
-from .model import MOSCOW, clock, public_text
+from .model import MOSCOW
+from .presentation import changes_message
 
 JOIN = """SELECT o.*,c.gid,c.delta,c.created,c.before_snap,c.after_snap,s.feed,
         h.snap AS head,u.rev AS actual_rev,u.gid AS actual_gid,u.notify,u.blocked
@@ -35,52 +36,6 @@ def recover(store, now):
     store.db.execute("""UPDATE outbox SET state=CASE state WHEN 'leased' THEN 'ready' ELSE 'unknown' END,
                        lease_until=NULL,updated=? WHERE state IN ('sending','leased') AND lease_until<=?""",
                      (now,now))
-
-
-def text_length(text):
-    return len(text.encode("utf-16-le"))//2
-
-
-def shorten(text,limit):
-    if text_length(text)<=limit:
-        return text
-    return text.encode("utf-16-le")[:(limit-1)*2].decode("utf-16-le","ignore")+"…"
-
-
-def when(e):
-    return datetime.fromisoformat(e["day"]).strftime("%d.%m") + (
-        " "+clock(e["start_min"]) if e["start_min"] is not None else "")
-
-
-def line(event):
-    return when(event)+" · "+event["title"]+(" · "+event["room"] if event["room"] else "")
-
-
-def render(parts):
-    lines = ["Изменения в вашем расписании"]
-    for left,right,confidence in parts:
-        if confidence in ("probable","matched") and len(left)==len(right)==1:
-            a,b = left[0],right[0]
-            text = line(b)
-            if confidence=="probable":
-                text += f" · вероятный перенос с {when(a)}"
-            for field in ("room","teacher_text","kind","subgroup","mode","notes","day","start_min","end_min","slot"):
-                if a[field]!=b[field] and not (field=="day" and confidence=="probable"):
-                    def label(value):
-                        if field in ("start_min","end_min") and value is not None:
-                            return clock(value)
-                        return str(value) if value not in (None,"") else "не указано"
-                    text += f"\n{diff.LABELS[field]}: {label(a[field])} → {label(b[field])}"
-            lines.append(shorten(text,850))
-        else:
-            for name,rows in (("Было",left),("Стало",right)):
-                lines.extend(shorten(f"{name} · {line(row)}",600) for row in rows)
-    result = lines[0]
-    for index,row in enumerate(lines[1:],1):
-        if text_length(result+"\n"+row)>3400:
-            return public_text(result)+f"\nЕщё записей: {len(lines)-index}. Откройте /week."
-        result += "\n"+row
-    return public_text(result)
 
 
 def net_changes(projected):
@@ -171,7 +126,7 @@ def claim(store,now,inflight=()):
         # One serialized writer prepares and starts the attempt in this transaction.
         store.db.executemany("""UPDATE outbox SET state='sending',lease_until=?,attempt=?,updated=?
                                 WHERE id=?""",((now+60,n,now,i) for i,n in attempts))
-        return Job(uid,attempts,render(parts))
+        return Job(uid,attempts,changes_message(parts).html())
 
 
 def complete(store,job,outcome,now):

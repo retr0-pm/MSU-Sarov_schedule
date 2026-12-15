@@ -187,6 +187,7 @@ async def telegram_worker(db,refresh,settings,token,write_allowed,heartbeat):
     import httpx
     from telegram import Bot
     from telegram.error import BadRequest,Conflict,Forbidden,InvalidToken,NetworkError,RetryAfter,TelegramError
+    from telegram.constants import ParseMode
     from telegram.request import HTTPXRequest
 
     def request():
@@ -207,7 +208,7 @@ async def telegram_worker(db,refresh,settings,token,write_allowed,heartbeat):
             profile = await db("profile",uid)
             from .bot import revision
             controller.buttons.screens[nonce].expected = revision(profile)
-            message = await bot.send_message(uid,body,reply_markup=InlineKeyboardMarkup(
+            message = await bot.send_message(uid,body,parse_mode=ParseMode.HTML,reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton("Открыть неделю",callback_data=f"v1.{nonce}.0")]]),
                 link_preview_options=LinkPreviewOptions(is_disabled=True))
         except RetryAfter as error:

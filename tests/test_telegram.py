@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 from telegram import Bot,Update
 from telegram.request import BaseRequest
 
-from msu_sarov.bot import Controller,Screens
+from msu_sarov.bot import Controller,Rate,Screens
 from msu_sarov.store import Store
 from msu_sarov.runtime import Refresh
 from test_schedule import NOW,publication
@@ -112,6 +112,19 @@ class TelegramFlow(unittest.IsolatedAsyncioTestCase):
             await controller.handle(update(6,data("Сегодня"),msgid))
             test.assertIn("Численные методы",request.calls[-1][1]["text"])
             test.assertIn("Процессы переноса",request.calls[-1][1]["text"])
+            test.assertEqual(request.calls[-1][0],"editMessageText")
+            test.assertEqual(request.calls[-1][1]["parse_mode"],"HTML")
+            test.assertEqual(request.message_id,msgid)
+
+            controller.rate = Rate()
+            await controller.handle(update(7,data("‹ Меню"),msgid))
+            await controller.handle(update(8,data("Оформление"),msgid))
+            test.assertIn("✓ Компактный",str(request.calls[-1][1]["reply_markup"]))
+            await controller.handle(update(9,data("Подробный"),msgid))
+            test.assertEqual(db.profile(123)["display_mode"],"detailed")
+            test.assertIn("✓ Подробный",str(request.calls[-1][1]["reply_markup"]))
+            test.assertEqual(request.message_id,msgid)
+
 
     async def test_recent_api_attempt_does_not_delay_exam_or_backup(self):
         class EndIteration(Exception):
