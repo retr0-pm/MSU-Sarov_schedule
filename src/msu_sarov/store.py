@@ -40,6 +40,13 @@ class Store:
         # One serialized connection also covers SQLite builds before WAL-reset fixes.
         self.db = sqlite3.connect(path, isolation_level=None)
         self.db.row_factory = sqlite3.Row
+        try:
+            self._initialize(wal)
+        except BaseException:
+            self.db.close()
+            raise
+
+    def _initialize(self, wal):
         if wal is None:
             v = sqlite3.sqlite_version_info
             wal = v >= (3,51,3) or (3,50,7) <= v < (3,51,0) or (3,44,6) <= v < (3,45,0)
@@ -49,7 +56,6 @@ class Store:
         version = self.scalar("PRAGMA user_version")
         migrations = ("001.sql","002.sql")
         if version > len(migrations):
-            self.db.close()
             raise RuntimeError("unsupported schema version")
         directory = Path(__file__).with_name("migrations")
         for filename in migrations[version:]:
