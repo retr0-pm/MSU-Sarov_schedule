@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from telegram import Bot,Update
 from telegram.request import BaseRequest
 
 from msu_sarov.bot import Controller,Screens
 from msu_sarov.store import Store
+from msu_sarov.runtime import Refresh
 from test_schedule import NOW,publication
 
 REAL_DATETIME = datetime
@@ -60,7 +63,7 @@ class TelegramFlow(unittest.IsolatedAsyncioTestCase):
             return getattr(db,op)(*args)
 
         controller = Controller(bot,Screens(call,{},"Оператор"),lambda:True)
-        principal = {"id":123,"is_bot":False,"first_name":"Student"}
+        principal = {"id":123,"is_bot":False,"first_name":"Student","username":"fixture_student"}
         chat = {"id":123,"type":"private"}
         test = self
 
@@ -87,7 +90,15 @@ class TelegramFlow(unittest.IsolatedAsyncioTestCase):
                 return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
 
         with patch("msu_sarov.bot.datetime",Frozen),patch("msu_sarov.bot.time.time",lambda:NOW.timestamp()):
+            controller.allowed_user_ids = frozenset()
+            calls = len(request.calls)
             await controller.handle(update(1))
+            self.assertEqual(len(request.calls), calls)
+            self.assertIsNone(db.profile(123))
+            controller.pilot_username = "fixture_student"
+            await controller.handle(update(1))
+            self.assertEqual(db.pilot_uid(), 123)
+            self.assertFalse(db.claim_pilot(456))
             msgid = request.message_id
             await controller.handle(update(2,data("1 курс"),msgid))
             await controller.handle(update(3,data("Г-1"),msgid))
@@ -101,3 +112,22 @@ class TelegramFlow(unittest.IsolatedAsyncioTestCase):
             await controller.handle(update(6,data("Сегодня"),msgid))
             test.assertIn("Численные методы",request.calls[-1][1]["text"])
             test.assertIn("Процессы переноса",request.calls[-1][1]["text"])
+
+    async def test_recent_api_attempt_does_not_delay_exam_or_backup(self):
+        class EndIteration(Exception):
+            pass
+
+        database = AsyncMock(side_effect=[time.time(), None])
+        refresh = Refresh(database,"/unused")
+        refresh.api = AsyncMock()
+        refresh.session = AsyncMock()
+        refresh.rotate_backup = AsyncMock()
+        settings = SimpleNamespace(refresh_seconds=3600,backup_dir=None)
+        heartbeat = {}
+        with patch("msu_sarov.runtime.asyncio.sleep",side_effect=EndIteration):
+            with self.assertRaises(EndIteration):
+                await refresh.scheduled(settings,lambda:True,heartbeat)
+        refresh.api.assert_not_awaited()
+        refresh.session.assert_awaited_once()
+        refresh.rotate_backup.assert_awaited_once_with(settings)
+        self.assertIn("refresh_loop",heartbeat)

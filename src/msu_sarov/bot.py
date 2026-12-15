@@ -370,8 +370,10 @@ class Controller:
                 "/tomorrow":("day",1,0),"/week":("week",0,0),"/filters":("filters",),
                 "/settings":("profile",),"/privacy":("privacy",),"/delete":("delete",)}
 
-    def __init__(self,bot,screens,can_write):
+    def __init__(self,bot,screens,can_write,allowed_user_ids=None,pilot_username=None):
         self.bot,self.screens,self.can_write = bot,screens,can_write
+        self.allowed_user_ids = allowed_user_ids
+        self.pilot_username = pilot_username
         self.buttons,self.rate = Buttons(),Rate()
 
     async def display(self,uid,screen,query=None):
@@ -409,6 +411,17 @@ class Controller:
                     pass
             return
         uid = user.id
+        if self.allowed_user_ids is not None and uid not in self.allowed_user_ids:
+            if self.pilot_username is None:
+                return
+            claimed = await self.screens.call("pilot_uid")
+            if claimed != uid:
+                message = update.message
+                if (claimed is not None or not message or not message.text or
+                        not re.fullmatch(r"/start(?: [a-f0-9]{8})?",message.text) or
+                        (user.username or "").casefold()!=self.pilot_username or not self.can_write()
+                        or not await self.screens.call("claim_pilot",uid)):
+                    return
         if not self.rate.allow(uid):
             if query:
                 try:

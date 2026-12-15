@@ -267,6 +267,13 @@ class Store:
                             ((p["uid"],change,p["rev"],now+30,now) for p in audience if
                              diff.personal(delta,excluded[p["uid"]],overrides[p["uid"]],duplicates)))
 
+    def pilot_uid(self):
+        return self.scalar("SELECT value FROM service_state WHERE key='pilot_uid'")
+
+    def claim_pilot(self,uid):
+        self.db.execute("INSERT OR IGNORE INTO service_state VALUES('pilot_uid',?)",(uid,))
+        return self.pilot_uid() == uid
+
     def profile(self,uid):
         rows = self.rows("""SELECT u.*,c.name,c.course,c.catalog_rev,c.year,
             EXISTS(SELECT 1 FROM outbox o WHERE o.uid=u.uid AND o.state='unknown') as uncertain
@@ -351,6 +358,7 @@ class Store:
                 raise Stale()
             elif operation == "delete":
                 self.db.execute("DELETE FROM users WHERE uid=?",(uid,))
+                self.db.execute("DELETE FROM service_state WHERE key='pilot_uid' AND value=?",(uid,))
                 return True
             elif operation == "notify":
                 if user["blocked"] and value:

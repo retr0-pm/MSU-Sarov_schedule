@@ -128,23 +128,30 @@ class Refresh:
                     await self.db("state",course["id"],"exam","error",seconds,seen.get(course["id"],[]))
 
     async def scheduled(self,settings,write_allowed,heartbeat):
+        attempted = await self.db("scalar","SELECT max(attempted_at) FROM feeds WHERE source='api'")
+        remaining = max(0,settings.refresh_seconds-180-(time.time()-attempted)) if attempted else 0
+        api_at = time.monotonic()+remaining
+        maintenance_at = 0.0
         while True:
             if write_allowed():
-                now = datetime.now(MOSCOW)
-                attempted = await self.db("scalar","SELECT max(attempted_at) FROM feeds WHERE source='api'")
-                remaining = settings.refresh_seconds-180-(time.time()-attempted) if attempted else 0
-                if remaining > 0:
-                    await asyncio.sleep(min(remaining,300))
-                    continue
-                await self.api(now)
+                if time.monotonic()>=api_at:
+                    await self.api(datetime.now(MOSCOW))
+                    api_at = time.monotonic()+settings.refresh_seconds+random.uniform(0,180)
                 if time.monotonic()>=self.exam_at:
-                    await self.session(now)
+                    await self.session(datetime.now(MOSCOW))
                     self.exam_at = time.monotonic()+86400
-                await self.rotate_backup(settings)
-            if shutil.disk_usage(settings.database.parent).free >= 256*1024**2:
-                await self.db("cleanup",int(time.time()))
+                if time.monotonic()>=maintenance_at:
+                    await self.rotate_backup(settings)
+                    await self.db("cleanup",int(time.time()))
+                    maintenance_at = time.monotonic()+3600
+                next_due = min(api_at,self.exam_at,maintenance_at)
+                delay = min(60,max(1,next_due-time.monotonic()))
+            else:
+                if shutil.disk_usage(settings.database.parent).free >= 256*1024**2:
+                    await self.db("cleanup",int(time.time()))
+                delay = 60
             heartbeat["refresh_loop"] = int(time.time())
-            await asyncio.sleep(settings.refresh_seconds+random.uniform(0,180) if write_allowed() else 60)
+            await asyncio.sleep(delay)
 
     async def rotate_backup(self,settings):
         if settings.backup_dir is None:
@@ -184,11 +191,15 @@ async def telegram_worker(db,refresh,settings,token,write_allowed,heartbeat):
 
     def request():
         return HTTPXRequest(connect_timeout=5,read_timeout=12,write_timeout=10,
-                            pool_timeout=5,httpx_kwargs={"trust_env":False})
+                            pool_timeout=5,proxy=settings.telegram_proxy,
+                            httpx_kwargs={"trust_env":False})
 
     bot = Bot(token=token,request=request(),get_updates_request=request())
 
     async def send(uid,body):
+        if (settings.allowed_user_ids is not None and uid not in settings.allowed_user_ids and
+                (settings.pilot_username is None or await db("pilot_uid") != uid)):
+            return Outcome("bad_request")
         from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
         controller = ui
         nonce = controller.buttons.add(uid,(("week",0,0),),None)
@@ -217,7 +228,8 @@ async def telegram_worker(db,refresh,settings,token,write_allowed,heartbeat):
         controller.buttons.screens[nonce].message_id = message.message_id
         return Outcome("ok",message_id=message.message_id)
 
-    ui = Controller(bot,Screens(db,refresh.status,settings.contact),write_allowed)
+    ui = Controller(bot,Screens(db,refresh.status,settings.contact),write_allowed,
+                    settings.allowed_user_ids,settings.pilot_username)
     while True:
         try:
             await bot.initialize()

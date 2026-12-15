@@ -6,6 +6,7 @@ import fcntl
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import tomllib
@@ -28,6 +29,9 @@ class Settings:
     backup_dir: Path | None
     refresh_seconds: int
     contact: str
+    allowed_user_ids: frozenset[int] | None = None
+    telegram_proxy: str | None = None
+    pilot_username: str | None = None
 
 
 def settings_from(path):
@@ -40,9 +44,24 @@ def settings_from(path):
     contact = values["contact"]
     if not isinstance(contact,str) or not contact.strip() or len(contact)>200:
         raise ValueError("operator contact")
+    allowed = values.get("allowed_user_ids")
+    if allowed is not None and (not isinstance(allowed,list) or
+            any(type(user_id) is not int or not 1<=user_id<2**63 for user_id in allowed)):
+        raise ValueError("pilot allowlist")
+    pilot_username = values.get("pilot_username")
+    if pilot_username is not None and (allowed is None or not isinstance(pilot_username,str)
+            or not re.fullmatch(r"[A-Za-z0-9_]{5,32}",pilot_username)):
+        raise ValueError("pilot username requires a closed allowlist")
+    proxy = values.get("telegram_proxy")
+    if proxy is not None:
+        match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})",proxy) if isinstance(proxy,str) else None
+        if not match or int(match[1])>65535:
+            raise ValueError("Telegram proxy must be a loopback HTTP CONNECT endpoint")
     return Settings(bot_id,Path(values["database"]),Path(values["health"]),
                     values.get("pdf_socket","/run/msu-schedule-pdf.sock"),
-                    Path(values["backup_dir"]) if values.get("backup_dir") else None,seconds,contact)
+                    Path(values["backup_dir"]) if values.get("backup_dir") else None,seconds,contact,
+                    frozenset(allowed) if allowed is not None else None,proxy,
+                    pilot_username.casefold() if pilot_username else None)
 
 
 @contextmanager
@@ -117,6 +136,7 @@ def main():
                         with store.transaction():
                             store.db.execute("DELETE FROM users")
                             store.db.execute("DELETE FROM applied")
+                            store.db.execute("DELETE FROM service_state WHERE key='pilot_uid'")
                     elif args.command=="status":
                         print(json.dumps(store.rows("""SELECT id,course,source,scope,status,checked_at,
                             pending_hash,pending_since FROM feeds ORDER BY id"""),ensure_ascii=False))
