@@ -1,0 +1,298 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import random
+import re
+import shutil
+import sqlite3
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime,timedelta
+from pathlib import Path
+
+from . import exams
+from .bot import Controller,Screens
+from .delivery import Outcome,deliver
+from .model import Group,InvalidSource,MOSCOW,Term
+from .source import Client,EXAMS,SCHEDULE,SourceUnavailable,collect,discover
+from .store import Store
+
+LOG = logging.getLogger(__name__)
+
+
+class Database:
+    def __init__(self):
+        self.executor = ThreadPoolExecutor(1,thread_name_prefix="sqlite")
+        self.store = None
+
+    async def open(self,path):
+        self.store = await self._execute(Store,path)
+
+    async def _execute(self,fn,*args):
+        return await asyncio.get_running_loop().run_in_executor(self.executor,fn,*args)
+
+    async def __call__(self,op,*args):
+        if isinstance(op,str):
+            fn = getattr(self.store,op)
+            return await self._execute(fn,*args)
+        return await self._execute(op,self.store,*args)
+
+    async def close(self):
+        if self.store:
+            await self("close")
+        self.executor.shutdown(wait=True)
+
+
+class Refresh:
+    def __init__(self,db,pdf_socket):
+        self.db = db
+        self.client = Client()
+        self.status = {}
+        self.courses = ()
+        self.discovery_at = 0.0
+        self.exam_at = 0.0
+        self.pdf_socket = pdf_socket
+        self.lock = asyncio.Lock()
+
+    async def api(self,now,accept=None):
+        monday = now.date()-timedelta(days=now.weekday())
+        async with self.lock:
+            if time.monotonic()>=self.discovery_at:
+                try:
+                    html = await asyncio.to_thread(self.client.get,SCHEDULE,"html")
+                    self.courses = discover(html)
+                    self.discovery_at = time.monotonic()+86400
+                except (InvalidSource,SourceUnavailable,UnicodeError):
+                    previous = await self.db("rows","SELECT id FROM courses ORDER BY id")
+                    self.courses = self.courses or tuple(r["id"] for r in previous) or (1,2)
+                    self.discovery_at = time.monotonic()+3600
+                    LOG.warning("discovery_failed")
+            for course in self.courses:
+                try:
+                    segments,status = await asyncio.to_thread(collect,self.client,course,monday)
+                    if accept is None:
+                        results = await self.db("apply_course",course,segments,status,now)
+                    else:
+                        results = [await self.db("publish",s,now,accept) for s in segments]
+                    for period in tuple(self.status):
+                        if period[0]==course:
+                            del self.status[period]
+                    self.status.update({(course,day):state for day,state in status.items()})
+                    LOG.info("course=%d states=%s",course,[s for _,s in results])
+                except (InvalidSource,SourceUnavailable,UnicodeError):
+                    await self.db("state",course,"api","error",int(now.timestamp()))
+                    LOG.warning("course=%d refresh_rejected",course)
+
+    async def session(self,now,accept=None):
+        async with self.lock:
+            seconds = int(now.timestamp())
+            seen = {}
+            courses = await self.db("rows","SELECT id FROM courses")
+            try:
+                html = await asyncio.to_thread(self.client.get,EXAMS,"html")
+                links = exams.discover_exams(html)
+            except (InvalidSource,SourceUnavailable,UnicodeError):
+                links = []
+                LOG.warning("exam_discovery_failed")
+            feed_counts = {}
+            for course,url in links[:20]:
+                try:
+                    body = await asyncio.to_thread(self.client.get,url,"pdf")
+                    pages = await asyncio.to_thread(exams.extract,self.pdf_socket,body)
+                    known = await self.db("rows","SELECT * FROM cohorts WHERE course=? ORDER BY year",(course,))
+                    terms = await self.db("rows","SELECT year,name,external FROM terms")
+                    terms = {(s["year"],s["name"]):Term(**s) for s in terms}
+                    # Parse the declared year before mapping group names.
+                    match = re.search(r"\b\d{4}/\d{4}\b",pages[0][0])
+                    groups = [Group(r["prefix"],r["name"],r["department"]) for r in known
+                              if match and r["year"]==match[0]]
+                    segment = exams.parse_pages(pages,course,groups,terms,body)
+                    scope = course,segment.term,segment.scope
+                    feed_counts.setdefault(scope,[]).append(segment)
+                except (OSError,ValueError,TypeError,EOFError,SourceUnavailable):
+                    LOG.warning("course=%d exam_document_rejected",course)
+            for scope,segments in feed_counts.items():
+                if len(segments)!=1:
+                    LOG.warning("course=%d exam_scope_collision",scope[0])
+                    continue
+                try:
+                    feed,status = await self.db("publish",segments[0],now,accept)
+                    seen.setdefault(scope[0],[]).append(feed)
+                    LOG.info("course=%d exam_state=%s",scope[0],status)
+                except InvalidSource:
+                    LOG.warning("course=%d exam_publication_rejected",scope[0])
+            if accept is None:
+                for course in courses:
+                    await self.db("state",course["id"],"exam","error",seconds,seen.get(course["id"],[]))
+
+    async def scheduled(self,settings,write_allowed,heartbeat):
+        while True:
+            if write_allowed():
+                now = datetime.now(MOSCOW)
+                attempted = await self.db("scalar","SELECT max(attempted_at) FROM feeds WHERE source='api'")
+                remaining = settings.refresh_seconds-180-(time.time()-attempted) if attempted else 0
+                if remaining > 0:
+                    await asyncio.sleep(min(remaining,300))
+                    continue
+                await self.api(now)
+                if time.monotonic()>=self.exam_at:
+                    await self.session(now)
+                    self.exam_at = time.monotonic()+86400
+                await self.rotate_backup(settings)
+            if shutil.disk_usage(settings.database.parent).free >= 256*1024**2:
+                await self.db("cleanup",int(time.time()))
+            heartbeat["refresh_loop"] = int(time.time())
+            await asyncio.sleep(settings.refresh_seconds+random.uniform(0,180) if write_allowed() else 60)
+
+    async def rotate_backup(self,settings):
+        if settings.backup_dir is None:
+            return
+        directory = settings.backup_dir
+        directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+        path = directory / (datetime.now(MOSCOW).date().isoformat()+".sqlite3")
+        if not path.exists():
+            await self.db("backup",path)
+        expiry = time.time()-604800
+        for backup in directory.glob("????-??-??.sqlite3"):
+            if backup.stat().st_mtime<expiry:
+                backup.unlink()
+
+
+def write_health(path,payload):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload),encoding="utf-8")
+    tmp.replace(path)
+
+
+async def health(db,path,heartbeat,write_allowed):
+    while True:
+        feeds = await db("rows","SELECT course,source,status,checked_at,attempted_at FROM feeds")
+        queue = await db("rows","SELECT state,count(*) AS n,min(updated) AS oldest FROM outbox GROUP BY state")
+        payload = dict(heartbeat,now=int(time.time()),feeds=feeds,queue=queue,
+                       allow_writes=write_allowed(),free=shutil.disk_usage(path.parent).free)
+        write_health(path,payload)
+        await asyncio.sleep(60)
+
+
+async def telegram_worker(db,refresh,settings,token,write_allowed,heartbeat):
+    import httpx
+    from telegram import Bot
+    from telegram.error import BadRequest,Conflict,Forbidden,InvalidToken,NetworkError,RetryAfter,TelegramError
+    from telegram.request import HTTPXRequest
+
+    def request():
+        return HTTPXRequest(connect_timeout=5,read_timeout=12,write_timeout=10,
+                            pool_timeout=5,httpx_kwargs={"trust_env":False})
+
+    bot = Bot(token=token,request=request(),get_updates_request=request())
+
+    async def send(uid,body):
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
+        controller = ui
+        nonce = controller.buttons.add(uid,(("week",0,0),),None)
+        try:
+            profile = await db("profile",uid)
+            from .bot import revision
+            controller.buttons.screens[nonce].expected = revision(profile)
+            message = await bot.send_message(uid,body,reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("Открыть неделю",callback_data=f"v1.{nonce}.0")]]),
+                link_preview_options=LinkPreviewOptions(is_disabled=True))
+        except RetryAfter as error:
+            duration = error.retry_after
+            return Outcome("rate_limited",int(duration.total_seconds() if isinstance(duration,timedelta) else duration))
+        except Forbidden:
+            return Outcome("forbidden")
+        except BadRequest:
+            return Outcome("bad_request")
+        except (InvalidToken,Conflict):
+            return Outcome("auth")
+        except NetworkError as error:
+            if isinstance(error.__cause__,(httpx.ConnectError,httpx.ConnectTimeout,httpx.PoolTimeout)):
+                return Outcome("connect")
+            return Outcome("unknown")
+        except TelegramError:
+            return Outcome("unknown")
+        controller.buttons.screens[nonce].message_id = message.message_id
+        return Outcome("ok",message_id=message.message_id)
+
+    ui = Controller(bot,Screens(db,refresh.status,settings.contact),write_allowed)
+    while True:
+        try:
+            await bot.initialize()
+            if bot.id!=settings.bot_id or (await bot.get_webhook_info()).url:
+                raise RuntimeError("Telegram bot identity or webhook mismatch")
+            break
+        except (InvalidToken,Conflict):
+            raise RuntimeError("Telegram authorization failure") from None
+        except NetworkError:
+            LOG.warning("telegram_initialization_retry")
+            await asyncio.sleep(30)
+    worker = asyncio.create_task(deliver(db,send,write_allowed))
+    try:
+        offset = None
+        while True:
+            if worker.done():
+                worker.result()
+                raise RuntimeError("delivery stopped")
+            try:
+                updates = await bot.get_updates(offset=offset,limit=25,timeout=30,read_timeout=40,
+                                                allowed_updates=["message","callback_query"])
+                heartbeat["poll_ok"] = int(time.time())
+            except (InvalidToken,Conflict):
+                raise RuntimeError("Telegram polling conflict or invalid token") from None
+            except RetryAfter as error:
+                delay = error.retry_after
+                await asyncio.sleep(delay.total_seconds() if isinstance(delay,timedelta) else delay)
+                continue
+            except NetworkError:
+                LOG.warning("telegram_poll_retry")
+                await asyncio.sleep(5)
+                continue
+            for update in updates:
+                try:
+                    await ui.handle(update)
+                except sqlite3.OperationalError as error:
+                    if getattr(error,"sqlite_errorcode",None) in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED):
+                        await asyncio.sleep(1)
+                        break
+                    raise
+                except (InvalidToken,Conflict):
+                    raise RuntimeError("Telegram poll action authorization failure") from None
+                except TelegramError:
+                    LOG.warning("telegram_interactive_error")
+                offset = update.update_id+1
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker,return_exceptions=True)
+        await bot.shutdown()
+
+
+async def run(settings,token,stop):
+    db = Database()
+    await db.open(settings.database)
+    refresh = Refresh(db,settings.pdf_socket)
+    heartbeat = {"started":int(time.time())}
+
+    def write_allowed():
+        return (datetime.now(MOSCOW).year>=2026 and
+                shutil.disk_usage(settings.database.parent).free>=256*1024**2 and
+                (not settings.database.exists() or settings.database.stat().st_size<512*1024**2))
+
+    tasks = [asyncio.create_task(task) for task in (
+        health(db,settings.health,heartbeat,write_allowed),
+        refresh.scheduled(settings,write_allowed,heartbeat),
+        telegram_worker(db,refresh,settings,token,write_allowed,heartbeat),
+        stop.wait(),
+    )]
+    try:
+        complete,_ = await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
+        for task in complete:
+            task.result()
+    finally:
+        # Keep the executor alive until an in-progress transaction has finished.
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks,return_exceptions=True)
+        await db.close()
