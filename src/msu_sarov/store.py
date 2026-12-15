@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import tempfile
 import time
 from collections import Counter, defaultdict
 from contextlib import contextmanager, closing
@@ -26,6 +27,10 @@ VE = """SELECT e.*, s.family, f.source, f.scope, f.checked_at, f.status
 
 class Stale(Exception):
     pass
+
+
+class BackupError(Exception):
+    """The backup target failed while the source database remained readable."""
 
 
 class Store:
@@ -268,12 +273,23 @@ class Store:
                             ((p["uid"],change,p["rev"],now+30,now) for p in audience if
                              diff.personal(delta,excluded[p["uid"]],overrides[p["uid"]],duplicates)))
 
-    def pilot_uid(self):
-        return self.scalar("SELECT value FROM service_state WHERE key='pilot_uid'")
+    def pilot_uid(self, now=None):
+        now = int(time.time()) if now is None else now
+        return self.scalar("""SELECT s.value FROM service_state s LEFT JOIN users u ON u.uid=s.value
+            WHERE s.key='pilot_uid' AND s.value>0 AND coalesce(u.touched+31536000,
+              (SELECT value FROM service_state WHERE key='pilot_enroll_until'),0)>?""", (now,))
 
-    def claim_pilot(self,uid):
-        self.db.execute("INSERT OR IGNORE INTO service_state VALUES('pilot_uid',?)",(uid,))
-        return self.pilot_uid() == uid
+    def claim_pilot(self, uid, now=None):
+        now = int(time.time()) if now is None else now
+        with self.transaction():
+            if self.db.execute("INSERT OR IGNORE INTO service_state VALUES('pilot_uid',?)", (uid,)).rowcount:
+                self.db.execute("INSERT INTO service_state VALUES('pilot_enroll_until',?)", (now+604800,))
+            return self.pilot_uid(now) == uid
+
+    def retire_pilot(self):
+        # A retired binding carries no Telegram ID and cannot be reclaimed by username.
+        self.db.execute("INSERT OR REPLACE INTO service_state VALUES('pilot_uid',0)")
+        self.db.execute("DELETE FROM service_state WHERE key='pilot_enroll_until'")
 
     def profile(self,uid):
         rows = self.rows("""SELECT u.*,c.name,c.course,c.catalog_rev,c.year,
@@ -365,7 +381,8 @@ class Store:
                 raise Stale()
             elif operation == "delete":
                 self.db.execute("DELETE FROM users WHERE uid=?",(uid,))
-                self.db.execute("DELETE FROM service_state WHERE key='pilot_uid' AND value=?",(uid,))
+                if self.scalar("SELECT value FROM service_state WHERE key='pilot_uid'") == uid:
+                    self.retire_pilot()
                 return True
             elif operation == "format":
                 if value not in ("compact","detailed"):
@@ -414,15 +431,21 @@ class Store:
 
     def backup(self,path):
         target = Path(path)
-        scratch = target.with_suffix(".temporary")
-        fd = os.open(scratch,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
+        if target.resolve() == self.path.resolve():
+            raise BackupError("backup destination matches the source")
+        fd, scratch = tempfile.mkstemp(prefix=".msu-backup-", suffix=".tmp", dir=target.parent)
         os.close(fd)
+        scratch = Path(scratch)
         try:
-            with closing(sqlite3.connect(scratch)) as db:
-                self.db.backup(db)
-                if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok" or db.execute(
-                        "PRAGMA foreign_key_check").fetchone():
-                    raise sqlite3.DatabaseError("backup verification failed")
+            try:
+                with closing(sqlite3.connect(scratch)) as db:
+                    self.db.backup(db)
+                    if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok" or db.execute(
+                            "PRAGMA foreign_key_check").fetchone():
+                        raise sqlite3.DatabaseError("backup verification failed")
+            except sqlite3.Error as error:
+                self.check()
+                raise BackupError("backup database failed") from error
             with scratch.open("rb") as stream:
                 os.fsync(stream.fileno())
             os.replace(scratch,target)
@@ -435,6 +458,22 @@ class Store:
             scratch.unlink(missing_ok=True)
 
     def cleanup(self,now):
+        with self.transaction():
+            if self.scalar("SELECT value FROM service_state WHERE key='pilot_uid'") and self.pilot_uid(now) is None:
+                self.retire_pilot()
+            self._cleanup(now)
+
+    def _cleanup(self, now):
+        earliest = self.scalar("""SELECT min(c.after_snap) FROM changes c
+            JOIN outbox o ON o.change_id=c.id
+            WHERE o.state IN ('ready','retry','leased','sending') AND c.created>=?""", (now-86400,))
+        # Delivery may need the other feed as it stood before a queued transition.
+        retain_context = ""
+        context_args = ()
+        if earliest is not None:
+            retain_context = """ AND id<? AND id NOT IN
+                    (SELECT max(id) FROM snapshots WHERE id<? GROUP BY feed)"""
+            context_args = (earliest, earliest)
         conditions = [
             ("applied","update_id","expires<?",(now,)),
             ("users","uid","touched<?",(now-365*86400,)),
@@ -444,7 +483,7 @@ class Store:
             ("snapshots","id","verified_at<? AND id NOT IN (SELECT snap FROM heads) "
              "AND id NOT IN (SELECT before_snap FROM changes UNION SELECT after_snap FROM changes) "
              "AND id NOT IN (SELECT max(s.id) FROM snapshots s JOIN heads h ON s.feed=h.feed "
-             "WHERE s.id<h.snap GROUP BY s.feed)",(now-172800,)),
+             "WHERE s.id<h.snap GROUP BY s.feed)" + retain_context,(now-172800,*context_args)),
             ("teachers","id","id NOT IN (SELECT teacher FROM event_teachers)",()),
         ]
         for table,column,where,args in conditions:

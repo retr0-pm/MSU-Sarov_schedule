@@ -113,8 +113,9 @@ def btn(label,route,*args):
 
 
 class Screens:
-    def __init__(self,call,status,contact):
+    def __init__(self,call,status,contact,pdf_links=None):
         self.call,self.status,self.contact = call,status,contact
+        self.pdf_links = {} if pdf_links is None else pdf_links
 
     async def open(self,uid,action):
         run = self.call
@@ -270,7 +271,11 @@ class Screens:
         if session and not blocks:
             blocks.append(italic("На ближайшие даты сведений о сессии пока нет."))
         now = datetime.now(MOSCOW)
-        footer = freshness(coverage,now,session)
+        if session:
+            rendered = {(e["day"], e["source"]) for e in events}
+            coverage = [row for row in coverage if row["source"] == "exam"
+                        or (row["day"], row["source"]) in rendered]
+        footer = freshness(coverage, now)
         if session:
             footer = join((italic("ℹ️ Сверяйте даты и время с официальной ведомостью."),footer))
         text,index,total = timetable_page(join((heading,italic(subtitle))),blocks,footer,page)
@@ -304,6 +309,14 @@ class Screens:
                     links.append(url)
         for i,url in enumerate(links[:4],1):
             rows.append([("📄 Открыть PDF" if len(links)==1 else f"📄 Ведомость {i} (PDF)",url)])
+        if session and self.pdf_links:
+            listed = [url for url in self.pdf_links.get(profile["course"], ()) if url not in links]
+            for i, url in enumerate(listed[:4], 1):
+                try:
+                    url = check_url(url, pdf=True)
+                except InvalidSource:
+                    continue
+                rows.append([(f"📄 PDF курса {i}" if len(listed)>1 else "📄 PDF курса", url)])
         rows.append([("Сайт МГУ",EXAMS if session else SCHEDULE),btn("Исключённые","category","hidden",0)])
         rows.append([btn("‹ Меню","home")])
         return Screen(text,rows,revision(profile))
@@ -403,6 +416,7 @@ class Controller:
         from telegram.error import BadRequest
         actions = [action for row in screen.buttons for _,action in row if isinstance(action,tuple)]
         nonce = self.buttons.add(uid,actions,screen.expected)
+        entry = self.buttons.screens[nonce]
         count = iter(range(len(actions)))
         keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(safe(label),
             **({"callback_data":f"v1.{nonce}.{next(count)}"} if isinstance(action,tuple) else
@@ -418,7 +432,7 @@ class Controller:
                 ident = (await self.bot.send_message(uid,**kwargs)).message_id
         else:
             ident = (await self.bot.send_message(uid,**kwargs)).message_id
-        self.buttons.screens[nonce].message_id = ident
+        entry.message_id = ident
 
     async def handle(self,update):
         from telegram import Message
@@ -458,6 +472,8 @@ class Controller:
                 _,action,expected = self.buttons.access(uid,query.message.message_id,query.data)
                 if revision(await self.screens.call("profile",uid))!=expected:
                     raise Stale()
+                if self.can_write():
+                    await self.screens.call("touch", uid, int(time.time()))
                 if action[0]=="edit":
                     if not self.can_write():
                         return await self.display(uid,Screen(panel("Настройки временно недоступны",

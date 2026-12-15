@@ -15,7 +15,7 @@ def choices(rows):
         by_parent[(row["snap"],row["locator"].rsplit(":",1)[0])].append(row)
     result = {}
     overlaps = defaultdict(set)
-    for (_,parent), entries in by_parent.items():
+    for entries in by_parent.values():
         raw = json.loads(entries[0]["raw_json"])
         for a,b in combinations(entries,2):
             pair = tuple(sorted((a["variant"],b["variant"])))

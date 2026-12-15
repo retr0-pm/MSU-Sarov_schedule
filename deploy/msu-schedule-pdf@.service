@@ -4,10 +4,10 @@ Description=One isolated MSU examination document parser
 [Service]
 Type=exec
 DynamicUser=yes
-ExecStart=/opt/msu-schedule/current/pdf-venv/bin/python -B -m msu_sarov.exams
+ExecStart=/opt/msu-schedule/current/pdf-venv/bin/python -B -m msu_sarov.exams --require-memory-limit
 StandardInput=socket
 StandardOutput=socket
-StandardError=null
+StandardError=journal
 RuntimeMaxSec=25
 TimeoutStopSec=2
 MemoryMax=128M

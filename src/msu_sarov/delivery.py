@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from . import diff
-from .model import MOSCOW
+from .model import MOSCOW, key
 from .presentation import changes_message
 
 JOIN = """SELECT o.*,c.gid,c.delta,c.created,c.before_snap,c.after_snap,s.feed,
@@ -53,6 +53,48 @@ def net_changes(projected):
     left = [a[k] for k,v in sorted(balance.items()) for _ in range(-v)]
     right = [b[k] for k,v in sorted(balance.items()) for _ in range(v)]
     return [(left,right,"ambiguous")] if left or right else []
+
+
+def other_source_changed(store, row, parts, excluded, overrides):
+    """Compare the visible, potentially related cards in other feeds."""
+    events = [event for left, right, _ in parts for event in (*left, *right)]
+    if not events:
+        return False
+    days = json.dumps(sorted({event["day"] for event in events}))
+    # Snapshot order is exact even when several feeds publish in the same second.
+    versions = store.rows("""
+        SELECT h.snap AS current, (SELECT max(s.id) FROM snapshots s
+            WHERE s.feed=h.feed AND s.id<?) AS previous
+        FROM heads h JOIN snapshots s ON s.id=h.snap
+        WHERE h.feed<>? AND h.snap>? AND EXISTS (
+            SELECT 1 FROM coverage c WHERE c.feed=h.feed AND c.gid=?
+            AND c.day IN (SELECT value FROM json_each(?))
+        )
+    """, (row["after_snap"], row["feed"], row["after_snap"], row["gid"], days))
+    session = {"exam", "credit", "consultation"}
+
+    def related(candidate):
+        return any(candidate["subject"] == event["subject"] or
+                   key(candidate["title"]) == key(event["title"]) or
+                   (candidate["kind"] in session and event["kind"] in session
+                    and candidate["day"] == event["day"]
+                    and (candidate["start_min"] is None or event["start_min"] is None
+                         or candidate["start_min"] == event["start_min"]))
+                   for event in events)
+
+    for version in versions:
+        cards = store.rows("""
+            SELECT snap, day, title, kind, start_min, subject, variant, fingerprint
+            FROM events WHERE gid=? AND snap IN (?, ?)
+            AND day IN (SELECT value FROM json_each(?))
+        """, (row["gid"], version["previous"], version["current"], days))
+        counts = {version["previous"]: Counter(), version["current"]: Counter()}
+        for card in cards:
+            if diff.visible(card, excluded, overrides) and related(card):
+                counts[card["snap"]][card["fingerprint"]] += 1
+        if counts[version["previous"]] != counts[version["current"]]:
+            return True
+    return False
 
 
 def claim(store,now,inflight=()):
@@ -107,18 +149,16 @@ def claim(store,now,inflight=()):
             mark(tail,"dead")
             return None
         excluded,overrides = store.rules(uid)
+        cutoff = datetime.fromtimestamp(now, MOSCOW)
         projected = []
         for row in tail:
             delta, duplicates = json.loads(row["delta"])
-            days = {e["day"] for change in delta for side in ("before","after") for e in change[side]}
-            if days and store.scalar("""SELECT 1 FROM coverage cc JOIN heads hh ON hh.snap=cc.snap
-                JOIN snapshots ss ON ss.id=cc.snap WHERE cc.gid=? AND ss.feed<>? AND ss.verified_at>?
-                AND cc.day IN (SELECT value FROM json_each(?)) LIMIT 1""",
-                (row["gid"],row["feed"],row["created"],json.dumps(sorted(days)))):
+            parts = diff.personal(delta, excluded, overrides, duplicates)
+            if other_source_changed(store, row, parts, excluded, overrides):
                 mark(tail,"obsolete")
                 return None
-            projected.append(diff.personal(delta,excluded,overrides,duplicates,datetime.fromtimestamp(now,MOSCOW)))
-        parts = net_changes(projected)
+            projected.append(parts)
+        parts = list(diff.future_parts(net_changes(projected), cutoff))
         if not parts:
             mark(tail,"obsolete")
             return None
