@@ -1,0 +1,105 @@
+{
+  "published_at": "2026-12-14 15:08:34",
+  "semester": {
+    "id": 1,
+    "name": "Осенний семестр",
+    "academic_year": "2026/2027"
+  },
+  "course": 2,
+  "date": "2026-12-08",
+  "groups": [
+    {
+      "prefix": "ВМ",
+      "name": "ВМ-225",
+      "department": "Кафедра математики"
+    },
+    {
+      "prefix": "СКТ",
+      "name": "СКТ-225",
+      "department": "Кафедра математики"
+    },
+    {
+      "prefix": "ТФ",
+      "name": "ТФ-225",
+      "department": "Кафедра физики"
+    },
+    {
+      "prefix": "ЯФФ",
+      "name": "ЯФФ-225",
+      "department": "Кафедра физики"
+    },
+    {
+      "prefix": "ЛНОФ",
+      "name": "ЛНОФ-225",
+      "department": "Кафедра физики"
+    }
+  ],
+  "slots": [
+    {
+      "number": "1",
+      "start": "09:00",
+      "end": "10:35"
+    },
+    {
+      "number": "2",
+      "start": "10:45",
+      "end": "12:20"
+    },
+    {
+      "number": "3",
+      "start": "12:30",
+      "end": "14:05"
+    },
+    {
+      "number": "4",
+      "start": "15:00",
+      "end": "16:35"
+    },
+    {
+      "number": "5",
+      "start": "16:45",
+      "end": "18:20"
+    },
+    {
+      "number": "6",
+      "start": "18:30",
+      "end": "20:05"
+    }
+  ],
+  "lessons": [
+    {
+      "slot": {
+        "number": "1",
+        "start": "09:00:00",
+        "end": "10:35:00"
+      },
+      "group": "СКТ",
+      "groups": [
+        "СКТ"
+      ],
+      "source_id": 14453,
+      "is_note": false,
+      "title": "",
+      "teacher": "",
+      "room": "",
+      "public_details": "НИР: ВНИИЭФ",
+      "online": false,
+      "subgroups": [
+        {
+          "label": "1 подгруппа",
+          "title": "Научно-исследовательская работа",
+          "teacher": "",
+          "room": "",
+          "online": false
+        },
+        {
+          "label": "2 подгруппа",
+          "title": "СПЕЦКУРС Основы теории графов",
+          "teacher": "Преподаватель А",
+          "room": "Б119",
+          "online": true
+        }
+      ]
+    }
+  ]
+}

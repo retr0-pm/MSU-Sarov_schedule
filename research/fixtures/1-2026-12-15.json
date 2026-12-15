@@ -1,0 +1,186 @@
+{
+  "published_at": "2026-12-14 15:08:34",
+  "semester": {
+    "id": 1,
+    "name": "Осенний семестр",
+    "academic_year": "2026/2027"
+  },
+  "course": 1,
+  "date": "2026-12-15",
+  "groups": [
+    {
+      "prefix": "ВМ",
+      "name": "ВМ-126",
+      "department": "Кафедра математики"
+    },
+    {
+      "prefix": "СКТ",
+      "name": "СКТ-126",
+      "department": "Кафедра математики"
+    },
+    {
+      "prefix": "ТФ",
+      "name": "ТФ-126",
+      "department": "Кафедра физики"
+    },
+    {
+      "prefix": "ЯФФ",
+      "name": "ЯФФ-126",
+      "department": "Кафедра физики"
+    },
+    {
+      "prefix": "ЭЭП",
+      "name": "ЭЭП-126",
+      "department": "Кафедра физики"
+    }
+  ],
+  "slots": [
+    {
+      "number": "1",
+      "start": "09:00",
+      "end": "10:35"
+    },
+    {
+      "number": "2",
+      "start": "10:45",
+      "end": "12:20"
+    },
+    {
+      "number": "3",
+      "start": "12:30",
+      "end": "14:05"
+    },
+    {
+      "number": "4",
+      "start": "15:00",
+      "end": "16:35"
+    },
+    {
+      "number": "5",
+      "start": "16:45",
+      "end": "18:20"
+    },
+    {
+      "number": "6",
+      "start": "18:30",
+      "end": "20:05"
+    }
+  ],
+  "lessons": [
+    {
+      "slot": {
+        "number": "4",
+        "start": "15:00:00",
+        "end": "16:35:00"
+      },
+      "group": "ВМ",
+      "groups": [
+        "ВМ",
+        "СКТ",
+        "ТФ",
+        "ЯФФ",
+        "ЭЭП"
+      ],
+      "source_id": 14544,
+      "is_note": true,
+      "title": "Общая встреча",
+      "teacher": "",
+      "room": "Б211",
+      "public_details": "Начало в 14:30",
+      "online": false,
+      "subgroups": []
+    },
+    {
+      "slot": {
+        "number": "4",
+        "start": "15:00:00",
+        "end": "16:35:00"
+      },
+      "group": "СКТ",
+      "groups": [
+        "ВМ",
+        "СКТ",
+        "ТФ",
+        "ЯФФ",
+        "ЭЭП"
+      ],
+      "source_id": 14544,
+      "is_note": true,
+      "title": "Общая встреча",
+      "teacher": "",
+      "room": "Б211",
+      "public_details": "Начало в 14:30",
+      "online": false,
+      "subgroups": []
+    },
+    {
+      "slot": {
+        "number": "4",
+        "start": "15:00:00",
+        "end": "16:35:00"
+      },
+      "group": "ТФ",
+      "groups": [
+        "ВМ",
+        "СКТ",
+        "ТФ",
+        "ЯФФ",
+        "ЭЭП"
+      ],
+      "source_id": 14544,
+      "is_note": true,
+      "title": "Общая встреча",
+      "teacher": "",
+      "room": "Б211",
+      "public_details": "Начало в 14:30",
+      "online": false,
+      "subgroups": []
+    },
+    {
+      "slot": {
+        "number": "4",
+        "start": "15:00:00",
+        "end": "16:35:00"
+      },
+      "group": "ЯФФ",
+      "groups": [
+        "ВМ",
+        "СКТ",
+        "ТФ",
+        "ЯФФ",
+        "ЭЭП"
+      ],
+      "source_id": 14544,
+      "is_note": true,
+      "title": "Общая встреча",
+      "teacher": "",
+      "room": "Б211",
+      "public_details": "Начало в 14:30",
+      "online": false,
+      "subgroups": []
+    },
+    {
+      "slot": {
+        "number": "4",
+        "start": "15:00:00",
+        "end": "16:35:00"
+      },
+      "group": "ЭЭП",
+      "groups": [
+        "ВМ",
+        "СКТ",
+        "ТФ",
+        "ЯФФ",
+        "ЭЭП"
+      ],
+      "source_id": 14544,
+      "is_note": true,
+      "title": "Общая встреча",
+      "teacher": "",
+      "room": "Б211",
+      "public_details": "Начало в 14:30",
+      "online": false,
+      "subgroups": []
+    }
+  ]
+}

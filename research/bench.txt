@@ -1,0 +1,5 @@
+x86_64 3.14.4 3.46.1
+10 base KiB 404 extra KiB 0 wall ms 0.83 cpu ms 0.83 maxrss KiB 20240
+100 base KiB 404 extra KiB 0 wall ms 8.92 cpu ms 8.92 maxrss KiB 20240
+500 base KiB 404 extra KiB 84 wall ms 47.41 cpu ms 47.41 maxrss KiB 20368
+1000 base KiB 404 extra KiB 144 wall ms 97.1 cpu ms 97.09 maxrss KiB 20496
