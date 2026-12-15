@@ -3,18 +3,18 @@ from __future__ import annotations
 import copy
 import json
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from msu_sarov import diff, exams
-from msu_sarov.bot import Buttons, Screens, paginate, revision
+from msu_sarov.bot import Buttons, paginate, revision
 from msu_sarov.catalog import choices
 from msu_sarov.delivery import Outcome, claim, complete, recover, text_length
-from msu_sarov.model import Group, InvalidSource, MOSCOW, Term, digest
+from msu_sarov.model import Group, InvalidSource, MOSCOW, Term
 from msu_sarov.source import collect, decode_json, discover, validate_day
 from msu_sarov.store import Stale, Store
 
@@ -236,6 +236,64 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.store.publish(publication(rows),NOW)[1],"promoted")
         self.assertEqual(sorted((e["eid"],e["variant"]) for e in self.day(1)),prev)
 
+    def test_t8_changed_fields_and_ambiguous_match(self):
+        old = publication().events[0]
+        record = dict(day=old.day,start_min=old.start_min,end_min=old.end_min,slot=1,
+                      title=old.title,kind=old.kind,subgroup="",room="101",mode="unspecified",
+                      notes="",teacher_text="X",eid="previous",subject=1,variant=1,
+                      locator="0",external=None)
+        record["fingerprint"] = diff.fingerprint(record)
+        for field,value in (("subgroup","2"),("mode","online"),("notes","Уточнение"),
+                            ("kind","exam"),("room","202"),("teacher_text","Y"),
+                            ("start_min",545),("end_min",620),("day","2026-12-15")):
+            with self.subTest(field=field):
+                changed = dict(record,**{field:value})
+                changed["fingerprint"] = diff.fingerprint(changed)
+                self.assertNotEqual(record["fingerprint"],changed["fingerprint"])
+                self.assertEqual(len(diff.match([record],[changed])[0]),1)
+        other = dict(record,day="2026-12-15")
+        other["fingerprint"] = diff.fingerprint(other)
+        moved = dict(record,day="2026-12-16")
+        moved["fingerprint"] = diff.fingerprint(moved)
+        self.assertEqual(diff.match([record,other],[moved]),([], [([0,1],[0])]))
+
+    def test_t8_parallel_teacher_room_swap_is_uncertain(self):
+        def row(team,room,variant):
+            data = dict(day=MONDAY.isoformat(),start_min=540,end_min=635,slot=1,
+                        title="Язык",kind="class",subgroup="",room=room,mode="unspecified",
+                        notes="",teacher_text=team,eid="",subject=1,variant=variant,external=None)
+            data["fingerprint"] = diff.fingerprint(data)
+            return data
+        original = [row("X","101",1),row("Y","202",2)]
+        fresh = [row("X","202",1),row("Y","101",2)]
+        self.assertEqual(diff.match(original,fresh),([], [([0,1],[0,1])]))
+
+    def test_t8_confirm_variant_change_and_filter_both_sides(self):
+        self.start(1,2)
+        entries = {e["teacher_text"]:e for e in self.day(1)}
+        self.edit(1,"branches",[entries["Y"]["variant"]],False)
+        self.edit(2,"branches",[entries["X"]["variant"]],False)
+        for uid in (1,2):
+            self.edit(uid,"notify",None,True)
+        rows = sample()
+        rows[3]["slot"] = SLOTS[2]
+        baseline = publication({0:rows,2:sample(),7:sample()})
+        self.assertEqual(self.store.publish(baseline,NOW)[1],"pending")
+        modified_at = NOW+timedelta(minutes=11)
+        self.assertEqual(self.store.publish(baseline,modified_at)[1],"promoted")
+        self.store.db.execute("DELETE FROM outbox")
+        rows[2]["teacher"]="Y"
+        replacement = publication({0:rows,2:sample(),7:sample()})
+        self.assertEqual(self.store.publish(replacement,modified_at)[1],"pending")
+        self.assertEqual(self.store.publish(replacement,NOW+timedelta(minutes=22))[1],"promoted")
+        before = claim(self.store,self.now+22*60+32)
+        after = claim(self.store,self.now+22*60+32)
+        self.assertEqual((before.uid,after.uid),(1,2))
+        self.assertIn("Было",before.text)
+        self.assertNotIn("Стало",before.text)
+        self.assertIn("Стало",after.text)
+        self.assertNotIn("Было",after.text)
+
     def test_t9_small_loss_large_loss_and_coverage(self):
         self.start(1)
         self.edit(1,"notify",None,True)
@@ -321,6 +379,39 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.store.scalar("SELECT snap FROM heads"),old)
         self.assertEqual(self.store.scalar("SELECT count(*) FROM snapshots"),1)
         self.store.check()
+
+
+    def test_t14_sqlite_full_keeps_verified_version(self):
+        old = self.store.scalar("SELECT snap FROM heads")
+        max_pages = self.store.scalar("PRAGMA page_count")
+        self.store.db.execute(f"PRAGMA max_page_count={max_pages}")
+        huge = {day:[{**e,"public_details":"Уточнение "*600} for e in sample()] for day in range(28)}
+        with self.assertRaises(sqlite3.OperationalError) as error:
+            self.store.publish(publication(huge),NOW)
+        self.assertEqual(error.exception.sqlite_errorcode,sqlite3.SQLITE_FULL)
+        self.assertEqual(self.store.scalar("SELECT snap FROM heads"),old)
+        self.store.check()
+
+    def test_t14_sigkill_leaves_no_partial_snapshot(self):
+        old = self.store.scalar("SELECT snap FROM heads")
+        child = """
+import os, signal, sqlite3, sys
+conn=sqlite3.connect(sys.argv[1])
+conn.execute("BEGIN IMMEDIATE")
+snap=conn.execute("INSERT INTO snapshots(feed,verified_at,semantic_hash,parser_rev) VALUES(1,1,?,1)",
+                  ("0"*64,)).lastrowid
+conn.execute("UPDATE heads SET snap=? WHERE feed=1",(snap,))
+os.kill(os.getpid(),signal.SIGKILL)
+"""
+        result = subprocess.run([sys.executable,"-B","-c",child,str(self.path)],timeout=10)
+        self.assertEqual(result.returncode,-9)
+        reopened = Store(self.path,wal=True)
+        try:
+            self.assertEqual(reopened.scalar("SELECT snap FROM heads"),old)
+            self.assertEqual(reopened.scalar("SELECT count(*) FROM snapshots"),1)
+            reopened.check(thorough=True)
+        finally:
+            reopened.close()
 
 
 class Interface(unittest.TestCase):

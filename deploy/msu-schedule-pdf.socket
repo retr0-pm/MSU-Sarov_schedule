@@ -1,0 +1,13 @@
+[Unit]
+Description=Local MSU examination document parser
+
+[Socket]
+ListenStream=/run/msu-schedule-pdf.sock
+Accept=yes
+SocketMode=0660
+SocketGroup=msu-schedule
+MaxConnections=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

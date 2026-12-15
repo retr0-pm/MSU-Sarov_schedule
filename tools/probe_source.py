@@ -1,6 +1,5 @@
 """Opt-in live validation. Print only counts and statuses. No Telegram requests."""
 import argparse
-import logging
 import struct
 import subprocess
 import sys
@@ -44,6 +43,6 @@ with tempfile.TemporaryDirectory() as work:
         groups = [Group(r["prefix"],r["name"],r["department"]) for r in db.rows(
                   "SELECT * FROM cohorts WHERE course=?",(course,))]
         terms = {(r["year"],r["name"]):Term(**r) for r in db.rows("SELECT year,name,external FROM terms")}
-        segment = exams.parse_pages(pages,course,groups,terms,body)
+        segment = exams.parse_pages(pages,course,groups,terms,body,url)
         print("exam",course,len(pages),len(segment.events),len(segment.days),db.publish(segment,now),flush=True)
     db.close()

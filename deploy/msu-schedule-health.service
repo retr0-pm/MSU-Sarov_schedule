@@ -1,0 +1,14 @@
+[Unit]
+Description=Inspect MSU Sarov Schedule heartbeat
+After=msu-schedule.service
+
+[Service]
+Type=oneshot
+User=msu-schedule
+Group=msu-schedule
+ExecStart=/opt/msu-schedule/current/venv/bin/python -B /opt/msu-schedule/current/deploy/healthcheck.py
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict

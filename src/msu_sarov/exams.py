@@ -113,8 +113,10 @@ def worker():
     sys.stdout.buffer.write(struct.pack("!I",len(result))+result)
 
 
-def parse_pages(pages, course, groups, terms, body):
+def parse_pages(pages, course, groups, terms, body, document_url=None):
     """Interpret observed Russian exam-table layout and validate every row."""
+    if document_url is not None:
+        check_url(document_url,pdf=True)
     groups = {g.name:g for g in groups}
     expected = None
     events = []
@@ -164,7 +166,7 @@ def parse_pages(pages, course, groups, terms, body):
                 notes = "" if len(clocks)==1 else f"В ведомости указано {t}. Уточните время на сайте."
                 events.append(make_draft(group.prefix,day,None,clocks[0] if len(clocks)==1 else None,
                             None,title,teacher,room,notes,False,"",False,None,
-                            f"pdf:{page}:{index}:{group.prefix}", {"cells":row},course,"exam"))
+                            f"pdf:{page}:{index}:{group.prefix}", {"cells":row,"document":document_url},course,"exam"))
     if not events or expected is None:
         raise InvalidSource("pdf_empty")
     year, name, season, program = expected

@@ -108,7 +108,7 @@ class Refresh:
                     match = re.search(r"\b\d{4}/\d{4}\b",pages[0][0])
                     groups = [Group(r["prefix"],r["name"],r["department"]) for r in known
                               if match and r["year"]==match[0]]
-                    segment = exams.parse_pages(pages,course,groups,terms,body)
+                    segment = exams.parse_pages(pages,course,groups,terms,body,url)
                     scope = course,segment.term,segment.scope
                     feed_counts.setdefault(scope,[]).append(segment)
                 except (OSError,ValueError,TypeError,EOFError,SourceUnavailable):
@@ -291,7 +291,8 @@ async def run(settings,token,stop):
         for task in complete:
             task.result()
     finally:
-        # Keep the executor alive until an in-progress transaction has finished.
+        # Interrupt source pauses and keep SQLite alive for in-progress writes.
+        refresh.client.stop_requested.set()
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks,return_exceptions=True)

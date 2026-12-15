@@ -1,0 +1,31 @@
+[Unit]
+Description=One isolated MSU examination document parser
+
+[Service]
+Type=exec
+DynamicUser=yes
+ExecStart=/opt/msu-schedule/current/pdf-venv/bin/python -B -m msu_sarov.exams
+StandardInput=socket
+StandardOutput=socket
+StandardError=null
+RuntimeMaxSec=25
+TimeoutStopSec=2
+MemoryMax=128M
+TasksMax=8
+CPUQuota=100%
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+InaccessiblePaths=-/etc/msu-schedule -/var/lib/msu-schedule -/run/msu-schedule -/run/credentials
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+LimitCORE=0

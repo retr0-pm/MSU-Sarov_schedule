@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from threading import Event
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -88,6 +89,7 @@ class Client:
         self.session.trust_env = False
         self.session.headers["User-Agent"] = "MSU-Sarov-Schedule/0.1"
         self.next_request = 0.0
+        self.stop_requested = Event()
 
     def get(self, url, kind, params=None, deadline=None):
         check_url(url, pdf=kind == "pdf")
@@ -99,7 +101,8 @@ class Client:
             delay = max(0, self.next_request - time.monotonic())
             if delay + time.monotonic() >= deadline:
                 raise SourceUnavailable("budget")
-            time.sleep(delay)
+            if self.stop_requested.wait(delay):
+                raise SourceUnavailable("shutdown")
             self.next_request = time.monotonic() + 2.2
             throttled = None
             try:
@@ -124,6 +127,8 @@ class Client:
                             raise InvalidSource("response_headers")
                         body = bytearray()
                         for chunk in response.iter_content(chunk_size=16384):
+                            if self.stop_requested.is_set():
+                                raise SourceUnavailable("shutdown")
                             if len(body) + len(chunk) > limit or time.monotonic() >= deadline:
                                 raise InvalidSource("response_limit")
                             body.extend(chunk)

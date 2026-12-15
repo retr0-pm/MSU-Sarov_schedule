@@ -64,6 +64,22 @@ def match(old, new):
     if len(remaining)*len(additions) > 10_000:
         return pairs, [(sorted(remaining),sorted(additions))]
 
+    parallel = defaultdict(lambda: ([],[]))
+    for side,rows,indexes in ((0,old,remaining),(1,new,additions)):
+        for i in indexes:
+            e = rows[i]
+            parallel[e["subject"],e["day"],e["start_min"],e["end_min"]][side].append(i)
+    for left,right in parallel.values():
+        if len(left)<2 or len(right)<2:
+            continue
+        parties = [old[i] for i in left]+[new[j] for j in right]
+        teams = {key(e["teacher_text"]) for e in parties}
+        rooms = {key(e["room"]) for e in parties if e["room"]}
+        if len(teams)>1 and len(rooms)>1:
+            # Assignment by teacher and assignment by room can disagree here.
+            frozen_old.update(left)
+            frozen_new.update(right)
+
     for stage in range(4):
         edges = [(i,j) for i in sorted(remaining-frozen_old) for j in sorted(additions-frozen_new)
                  if compare(old[i],new[j],stage)]

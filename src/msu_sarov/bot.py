@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import asyncio
+import json
 import logging
 import re
 import secrets
@@ -12,8 +12,8 @@ from datetime import datetime, timedelta
 from .catalog import choices
 from .delivery import shorten, text_length
 from .diff import visible
-from .model import MOSCOW, clock, public_text as safe
-from .source import EXAMS, SCHEDULE
+from .model import InvalidSource, MOSCOW, clock, public_text as safe
+from .source import EXAMS, SCHEDULE, check_url
 from .store import Stale
 
 LOGGER = logging.getLogger(__name__)
@@ -263,6 +263,17 @@ class Screens:
             rows.append([button for button in (btn("‹ День","day",offset-1,0) if offset>-14 else None,
                                                btn("Неделя","week",(lo-monday).days//7,0),
                                                btn("День ›","day",offset+1,0) if offset<34 else None) if button])
+        links = set()
+        for event in events:
+            if event["source"]!="exam":
+                continue
+            url = json.loads(event["raw_json"]).get("document")
+            if url:
+                try:
+                    links.add(check_url(url,pdf=True))
+                except InvalidSource:
+                    continue
+        rows.extend([(f"Ведомость PDF · {index}",url)] for index,url in enumerate(sorted(links)[:2],1))
         rows += [[("Сайт МГУ",EXAMS if route=="exams" else SCHEDULE),btn("Исключённые","category","hidden",0)],
                  [btn("‹ Меню","home")]]
         return Screen(title+"\n\n"+pages[index],rows,revision(profile))
