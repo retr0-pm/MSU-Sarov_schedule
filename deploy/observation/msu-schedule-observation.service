@@ -1,0 +1,22 @@
+[Unit]
+Description=Sample local MSU Sarov Schedule health and resource counters
+After=msu-schedule.service
+
+[Service]
+Type=oneshot
+User=msu-schedule
+Group=msu-schedule
+ExecStart=/usr/bin/python3 -B /opt/msu-schedule/observation/sample.py
+StateDirectory=msu-schedule-observation
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=20
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+LimitCORE=0
