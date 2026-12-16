@@ -129,6 +129,8 @@ class Screens:
         expected = revision(profile)
         route,*args = action
         today = datetime.now(MOSCOW).date()
+        if route=="help":
+            return self.help_screen(profile)
         if route=="privacy":
             text = panel("🔒 Конфиденциальность",
                          rich("Бот хранит ID личного чата, группу, фильтры, подписку и статус доставки."),
@@ -149,7 +151,8 @@ class Screens:
                           [[btn("Сегодня","day",0,0),btn("Завтра","day",1,0)],
                            [btn("Неделя","week",0,0),btn("🎓 Сессия","exams",0,0)],
                            [btn("Тонкая настройка","filters"),btn("Оформление","format")],
-                           [btn("Уведомления","notify"),btn("Профиль","profile")]],expected)
+                           [btn("Уведомления","notify"),btn("Профиль","profile")],
+                           [btn("❓ Помощь","help")]],expected)
         if route == "sheet":
             if overload:
                 return await self.table(uid,today,*args[:3],text_page=0)
@@ -200,7 +203,35 @@ class Screens:
         else:
             text = panel("📚 Расписание МГУ в Сарове",italic("Расписание ещё загружается. Загляните чуть позже."))
             rows = [[btn("Проверить снова","course"),("Сайт МГУ",SCHEDULE)]]
-        return Screen(text, rows+[[btn("Конфиденциальность","privacy")]],expected)
+        return Screen(text, rows+[[btn("❓ Помощь","help"),btn("Конфиденциальность","privacy")]],expected)
+
+    @staticmethod
+    def help_screen(profile):
+        if not profile:
+            return Screen(panel("❓ Как посмотреть расписание",
+                rich("Нажмите «Выбрать курс», выберите группу и подтвердите выбор."),
+                rich("Сразу будут видны все пары группы. Ненужные подгруппы и спецсеминары "
+                     "можно скрыть в «Тонкой настройке»."),
+                rich("В «Оформлении» можно выбрать текст или таблицу. "
+                     "Уведомления об изменениях включаются отдельно."),
+                italic("Время московское. /start вернёт к выбору курса.")),
+                [[btn("Выбрать курс","course")],[btn("Конфиденциальность","privacy")]])
+        text = panel("❓ Как пользоваться ботом",
+            rich(bold(profile["name"]), " · время московское\n",
+                 "/today — сегодня · /tomorrow — завтра\n/week — неделя с выбором дня"),
+            rich(bold("Нужна таблица?"), " Откройте «Оформление» → «Таблица». "
+                 "«Скачать оригинал» выдаст PNG без сжатия. "
+                 "«Общее расписание курса» покажет все группы без фильтров."),
+            rich(bold("Лишняя пара?"), " В /filters нажмите ☑, чтобы скрыть вариант. "
+                 "Чтобы вернуть его, откройте «Исключённые» и нажмите ☐."),
+            rich(bold("Уведомления "), "включены" if profile["notify"] else "выключены",
+                 ". Кнопка ниже открывает настройки оповещений о ваших парах."),
+            rich("/settings — сменить курс или группу\n/start — главное меню · /help — помощь"),
+            italic("Если кнопка устарела, откройте /start. Настройки сохранятся."))
+        return Screen(text,[[btn("Сегодня","day",0,0),btn("🎓 Сессия","exams",0,0)],
+                            [btn("Тонкая настройка","filters"),btn("Оформление","format")],
+                            [btn("Уведомления","notify"),btn("Профиль","profile")],
+                            [btn("Главное меню","home")]],revision(profile))
 
     @staticmethod
     def settings(profile,expected,route):
@@ -512,7 +543,7 @@ class Screens:
 
 
 class Controller:
-    COMMANDS = {"/start":("home",),"/help":("home",),"/today":("day",0,0),
+    COMMANDS = {"/start":("home",),"/help":("help",),"/today":("day",0,0),
                 "/tomorrow":("day",1,0),"/week":("week",0,0),"/filters":("filters",),
                 "/settings":("profile",),"/privacy":("privacy",),"/delete":("delete",)}
 

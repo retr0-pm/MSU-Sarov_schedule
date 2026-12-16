@@ -50,6 +50,48 @@ class FakeRequest(BaseRequest):
 
 
 class TelegramFlow(unittest.IsolatedAsyncioTestCase):
+    async def test_help_before_and_after_enrollment(self):
+        db = Store(":memory:")
+        self.addCleanup(db.close)
+        db.publish(publication(),NOW)
+        request = FakeRequest()
+        bot = Bot("950:example-dummy-credential",request=request,get_updates_request=request)
+        await bot.initialize()
+        self.addAsyncCleanup(bot.shutdown)
+
+        async def call(op,*args):
+            return getattr(db,op)(*args)
+
+        screens = Screens(call,{},"Оператор")
+        ui = Controller(bot,screens,lambda:True)
+        async def command(text):
+            msg = {"message_id":1,"date":int(NOW.timestamp()),"chat":{"id":123,"type":"private"},
+                   "from":{"id":123,"first_name":"Student","is_bot":False},"text":text}
+            await ui.handle(Update.de_json({"update_id":1,"message":msg},bot))
+            return request.calls[-1][1]
+
+        self.assertIn("❓ Помощь",str((await command("/start"))["reply_markup"]))
+        guest = await command("/help")
+        self.assertIn("Выбрать курс",guest["text"])
+        self.assertIn("Выбрать курс",str(guest["reply_markup"]))
+        self.assertIsNone(db.profile(123))
+        gid = db.scalar("SELECT id FROM cohorts WHERE prefix='Г'")
+        db.edit(123,None,("group",gid,None),2,int(NOW.timestamp()))
+        before = db.profile(123)
+        with patch("msu_sarov.bot.time.time",return_value=NOW.timestamp()):
+            help_msg = await command("/help@MSU_Sarov_schedule2_bot")
+        self.assertIn(before["name"],help_msg["text"])
+        self.assertIn("выключены",help_msg["text"])
+        self.assertIn("Исключённые",help_msg["text"])
+        self.assertIn("Скачать оригинал",help_msg["text"])
+        self.assertEqual(help_msg["parse_mode"],"HTML")
+        self.assertEqual(db.profile(123),before)
+        home = await screens.open(123,("home",))
+        help_action = next(a for row in home.buttons for label,a in row if label=="❓ Помощь")
+        screen = await screens.open(123,help_action)
+        self.assertEqual(screen.text.html(),help_msg["text"])
+        self.assertIn(("Главное меню",("home",)),screen.buttons[-1])
+
     async def test_real_ptb_types_and_private_callbacks(self):
         db = Store(":memory:")
         self.addCleanup(db.close)
