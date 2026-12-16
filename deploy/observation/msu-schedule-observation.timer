@@ -1,0 +1,11 @@
+[Unit]
+Description=Collect minute-by-minute MSU Sarov Schedule measurements
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=5s
+Unit=msu-schedule-observation.service
+
+[Install]
+WantedBy=timers.target
