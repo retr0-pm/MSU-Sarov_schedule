@@ -51,6 +51,17 @@ class Usage(unittest.TestCase):
         for name in ("activity_features","activity_days"):
             self.assertEqual(db.scalar("SELECT count(*) FROM "+name),0)
 
+    def test_distinct_people_within_each_window(self):
+        events = [(30,3,"day"),(29,2,"week"),(7,1,"exams"),(6,1,"day"),
+                  (5,2,"help"),(0,1,"day"),(0,1,"course_table"),(0,3,"filters")]
+        for seq,(age,uid,feature) in enumerate(events,1):
+            activity.record(self.db,uid,feature,seq,T-age*86400)
+        for days,counts in ((1,(2,1,0,0,3)),(7,(3,1,1,1,5)),(30,(3,2,2,1,7))):
+            result = activity.report(self.db,T,days)
+            self.assertEqual(tuple(result[k] for k in
+                ("active","readers","returning","repeat_readers","requests")),counts)
+            self.assertEqual(result["daily"][0]["readers"],1)
+
     def test_withdrawal_and_deletion_do_not_restore_history(self):
         db = self.db
         rev = revision(db.profile(1))
@@ -145,7 +156,7 @@ class PrivateStats(unittest.IsolatedAsyncioTestCase):
         await self.send(3,"/stats")
         msg = self.request.calls[-1][1]
         self.assertTrue(msg["protect_content"])
-        self.assertIn("Активны — 1",msg["text"])
+        self.assertIn("Пользовались ботом — 1",msg["text"])
         self.assertNotIn("SameHandle",str(msg))
         self.assertEqual(activity.report(self.db,T,7)["requests"],1)
         data = msg["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
@@ -154,6 +165,25 @@ class PrivateStats(unittest.IsolatedAsyncioTestCase):
         await self.send(3,callback=data)
         self.assertIn("Статистика · Сегодня",self.request.calls[-1][1]["text"])
         self.assertEqual(self.request.calls[-1][0],"editMessageText")
+
+    async def test_all_profiles_but_no_signup_menu_or_admin_reports(self):
+        for route in ("course","group","confirm_group","home","stats"):
+            self.assertIsNone(activity.section((route,)))
+        await self.send(3,"/stats")
+        self.assertIn("Пользовались ботом — 0",self.request.calls[-1][1]["text"])
+        await self.send(1,"/start")
+        self.assertEqual(activity.report(self.db,T,7)["active"],0)
+        buttons = self.request.calls[-1][1]["reply_markup"]["inline_keyboard"]
+        await self.send(1,callback=buttons[0][0]["callback_data"])
+        await self.send(1,"/tomorrow")
+        await self.send(2,"/help")
+        await self.send(3,"/week")
+        await self.send(3,"/stats")
+        message = self.request.calls[-1][1]["text"]
+        self.assertIn("Пользовались ботом — 3",message)
+        self.assertIn("Из них запрашивали расписание — 2",message)
+        self.assertIn("Обращений — 4",message)
+        self.assertEqual(activity.report(self.db,T,7,0),[])
 
     async def test_eligible_participants_only(self):
         self.db.edit(1,revision(self.db.profile(1)),("activity","summary","awards"),50,T)

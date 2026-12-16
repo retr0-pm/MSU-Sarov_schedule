@@ -20,8 +20,10 @@ def section(action):
         route = "course_table" if action[3] else action[1]
     if route in ("subject","category"):
         route = "filters"
-    if route in ("course","group","confirm_group"):
-        route = "profile"
+    # Registration, /start and returning to the main menu are not usage.
+    # Keep the old "home" label in SECTIONS for historical feature totals.
+    if route == "home":
+        return None
     return route if route in SECTIONS else None
 
 
@@ -77,11 +79,14 @@ def report(store,now,days,page=None):
     result = store.rows("""SELECT count(*) AS profiles,coalesce(sum(notify),0) AS subscribed,
         coalesce(sum(blocked),0) AS blocked FROM users""")[0]
     result.update(store.rows("""SELECT count(*) AS active,coalesce(sum(visits>1),0) AS "returning",
+        count(CASE WHEN schedule>0 THEN 1 END) AS readers,
+        count(CASE WHEN reading_days>1 THEN 1 END) AS repeat_readers,
         coalesce(sum(requests),0) AS requests,coalesce(sum(schedule),0) AS schedule
-        FROM (SELECT count(*) AS visits,sum(requests) AS requests,sum(schedule) AS schedule
+        FROM (SELECT count(*) AS visits,sum(requests) AS requests,sum(schedule) AS schedule,
+                     sum(schedule>0) AS reading_days
         FROM activity_days WHERE day BETWEEN ? AND ? GROUP BY uid)""",interval)[0])
     result["features"] = store.rows("""SELECT feature,sum(requests) AS n FROM activity_features
         WHERE day BETWEEN ? AND ? GROUP BY feature ORDER BY n DESC,feature""",interval)
-    result["daily"] = store.rows("""SELECT day,count(*) AS active,sum(requests) AS requests
+    result["daily"] = store.rows("""SELECT day,count(*) AS active,sum(schedule>0) AS readers,sum(requests) AS requests
         FROM activity_days WHERE day BETWEEN ? AND ? GROUP BY day ORDER BY day DESC LIMIT 7""",interval)
     return result

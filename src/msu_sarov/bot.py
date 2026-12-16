@@ -226,21 +226,25 @@ class Screens:
                                  lambda n:("stats",days,n)),[btn("‹ К сводке","stats",days)]]
             return Screen(join(lines,"\n\n"),rows,expected,protected=True)
         lines = [bold(f"📊 Статистика · {label}"),
-                 rich(f"Профилей сейчас — {result['profiles']}\nПодписки — {result['subscribed']} · "
-                      f"блокировки — {result['blocked']}"),
-                 rich(bold(f"Активны — {result['active']}"),f"\nОбращений — {result['requests']}\n"
-                      f"Из них к расписанию — {result['schedule']}")]
+                 rich(bold(f"Пользовались ботом — {result['active']}"),
+                      f"\nИз них запрашивали расписание — {result['readers']}")]
         if days>1:
-            lines.append(rich(f"Заходили в разные дни — {result['returning']}"))
+            lines.append(rich(bold("Возвращались в другие дни"),
+                              f"\nК боту — {result['returning']}"
+                              f"\nК расписанию — {result['repeat_readers']}"))
+        lines.append(rich(f"Обращений — {result['requests']}\nИз них к расписанию — {result['schedule']}"))
         if result["features"]:
             lines.append(rich(bold("Все обращения по разделам"),"\n",
                 "\n".join(f"{activity.SECTIONS[r['feature']]} · {r['n']}" for r in result["features"])))
         if result["daily"]:
-            lines.append(rich(bold("Последние дни · люди / обращения"),"\n",
-                "\n".join(f"{date.fromisoformat(r['day']):%d.%m} · {r['active']} / {r['requests']}"
+            lines.append(rich(bold("По дням · люди / расписание / запросы"),"\n",
+                "\n".join(f"{date.fromisoformat(r['day']):%d.%m} · {r['active']} / {r['readers']} / {r['requests']}"
                           for r in result["daily"])))
-        lines.append(italic("По Москве, включая сегодня. Без администратора. "
-                            "В общих числах по разделам остаются обращения удалённых профилей."))
+        lines.append(rich(f"Профилей сейчас — {result['profiles']}\nПодписки — {result['subscribed']} · "
+                          f"блокировки — {result['blocked']}"))
+        lines.append(italic("Каждый человек учитывается один раз за период. По Москве, включая сегодня. "
+                            "Регистрация, меню и /stats не считаются. "
+                            "В суммах по разделам остаются обращения удалённых профилей."))
         rows = [[btn(("✓ " if n==days else "")+title,"stats",n) for n,title in activity.PERIODS.items()],
                 [btn("Участники зачёта","stats",days,0)],[btn("‹ Меню","home")]]
         return Screen(join(lines,"\n\n"),rows,expected,protected=True)
@@ -799,7 +803,7 @@ class Controller:
                             await self.screens.call("edit",uid,revision(profile),("unblock",None,None),
                                                     update.update_id,int(time.time()))
             admin = self.screens.stats_admin_id
-            if track and admin is not None and uid!=admin and self.can_write():
+            if track and admin is not None and self.can_write():
                 feature = activity.section(action)
                 if feature:
                     await self.screens.call(activity.record,uid,feature,update.update_id,int(time.time()))
