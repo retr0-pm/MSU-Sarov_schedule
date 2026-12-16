@@ -33,6 +33,7 @@ class Settings:
     telegram_proxy: str | None = None
     pilot_username: str | None = None
     pdf_mode: str = "links"
+    stats_admin_id: int | None = None
 
 
 def settings_from(path):
@@ -45,6 +46,9 @@ def settings_from(path):
     contact = values["contact"]
     if not isinstance(contact,str) or not contact.strip() or len(contact)>200:
         raise ValueError("operator contact")
+    admin = values.get("stats_admin_id")
+    if admin is not None and (type(admin) is not int or not 1 <= admin < 2**63):
+        raise ValueError("stats admin")
     allowed = values.get("allowed_user_ids")
     if allowed is not None and (not isinstance(allowed,list) or
             any(type(user_id) is not int or not 1<=user_id<2**63 for user_id in allowed)):
@@ -65,7 +69,7 @@ def settings_from(path):
                     values.get("pdf_socket","/run/msu-schedule-pdf.sock"),
                     Path(values["backup_dir"]) if values.get("backup_dir") else None,seconds,contact,
                     frozenset(allowed) if allowed is not None else None,proxy,
-                    pilot_username.casefold() if pilot_username else None, pdf_mode)
+                    pilot_username.casefold() if pilot_username else None, pdf_mode, admin)
 
 
 @contextmanager

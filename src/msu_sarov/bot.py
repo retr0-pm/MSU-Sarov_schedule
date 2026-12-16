@@ -9,6 +9,7 @@ from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
+from . import activity
 from .catalog import choices
 from .diff import visible
 from .model import InvalidSource, MOSCOW, public_text as safe
@@ -39,6 +40,7 @@ class Screen:
     expected: tuple | None = None
     photo: bytes | None = None
     filename: str = ""
+    protected: bool = False
 
     def __post_init__(self):
         if isinstance(self.text,str):
@@ -118,10 +120,11 @@ def btn(label,route,*args):
 
 
 class Screens:
-    def __init__(self,call,status,contact,pdf_links=None):
+    def __init__(self,call,status,contact,pdf_links=None,stats_admin_id=None):
         self.call,self.status,self.contact = call,status,contact
         self.pdf_links = {} if pdf_links is None else pdf_links
         self.cache = TableCache()
+        self.stats_admin_id = stats_admin_id
 
     async def open(self,uid,action,*,overload=False):
         run = self.call
@@ -129,15 +132,26 @@ class Screens:
         expected = revision(profile)
         route,*args = action
         today = datetime.now(MOSCOW).date()
+        if route=="stats":
+            if self.stats_admin_id is None or uid!=self.stats_admin_id:
+                raise Stale()
+            return await self.statistics(expected,*args)
         if route=="help":
             return self.help_screen(profile)
         if route=="privacy":
+            usage = rich("За 30 дней храним число обращений по дням для каждого профиля. "
+                         "Запросы по разделам считаем без привязки к профилю. "
+                         "Тексты сообщений не сохраняем. Зачёт включён по умолчанию. "
+                         "Баллы и ссылку на профиль видит только администратор. "
+                         "Выйти можно в разделе «Учёт активности».") if self.stats_admin_id else Rich()
             text = panel("🔒 Конфиденциальность",
                          rich("Бот хранит ID личного чата, группу, фильтры, подписку и статус доставки."),
+                         usage,
                          rich("Сообщения передаются через Telegram. Удалить профиль можно командой /delete."),
                          italic("Неактивные профили удаляются через год. Резервные копии хранятся до 7 дней."),
                          rich("Контакт · ",self.contact))
-            return Screen(text,[[btn("‹ Назад","home")]],expected)
+            rows = [[btn("Учёт активности","activity")]] if self.stats_admin_id and profile else []
+            return Screen(text,rows+[[btn("‹ Назад","home")]],expected)
         if route in ("course","group","confirm_group") or not profile:
             return await self.enrollment(profile,expected,route,args,today)
         if route=="home":
@@ -145,6 +159,12 @@ class Screens:
                             italic(f"{profile['name']} · {profile['course']} курс")))
             alerts = "🔔 Уведомления включены" if profile["notify"] else "🔕 Уведомления выключены"
             lines = [heading,italic(alerts)]
+            if self.stats_admin_id:
+                if profile["activity"]=="awards":
+                    lines.append(italic("Зачёт включён. Баллы и ссылку на профиль видит только администратор. "
+                                        "Выйти можно в «Профиле» → «Учёт активности»."))
+                else:
+                    lines.append(italic("Зачёт выключен. Настройки — в «Профиле» → «Учёт активности»."))
             if profile["uncertain"]:
                 lines.append(italic("Одно из уведомлений могло не дойти."))
             return Screen(join(lines,"\n\n"),
@@ -168,13 +188,72 @@ class Screens:
             return await self.timetable(uid,route,args,today)
         if route in ("filters","category","subject"):
             return await self.filters(uid,route,args,today)
+        if route=="activity" and self.stats_admin_id:
+            return self.participation(profile)
         if route in ("profile","notify","delete","format"):
-            return self.settings(profile,expected,route)
+            screen = self.settings(profile,expected,route)
+            if route=="profile" and self.stats_admin_id:
+                screen.buttons.insert(1,[btn("Учёт активности","activity")])
+            return screen
         if route=="confirm":
             description,edit,back = args
             return Screen(panel("Подтверждение",rich(description)),
                           [[btn("Подтвердить","edit",edit,back)],[("‹ Отмена",back)]],expected)
         return await self.open(uid,("home",))
+
+    @staticmethod
+    def participation(profile):
+        state = profile["activity"]
+        options = {"awards":"Участвовать в зачёте","summary":"Только сводка","off":"Отключить и удалить"}
+        text = panel("Учёт активности",
+            rich("Для улучшения бота считаем обращения за последние 30 дней. "
+                 "В сводке администратор видит общие цифры без списка пользователей."),
+            rich(bold("Зачёт включён по умолчанию"),"\nЗа день с запросом расписания — один балл. "
+                 "Только администратор видит баллы участников и ссылки на их профили Telegram."),
+            rich("«Только сводка» обнулит баллы. Отключение удалит личные счётчики. "
+                 "Общие числа по разделам и уже отправленные отчёты останутся."),
+            italic("Выбор не влияет на расписание и уведомления."))
+        rows = [[btn(("✓ " if value==state else "")+label,"edit",("activity",state,value),("activity",))]
+                for value,label in options.items()]
+        return Screen(text,rows+[[btn("‹ Профиль","profile")]],revision(profile))
+
+    async def statistics(self,expected,days=7,page=None):
+        result = await self.call(activity.report,int(time.time()),days,page)
+        label = activity.PERIODS[days]
+        if page is not None:
+            lines = [bold(f"Зачёт · {label}"),italic("Один балл за день с запросом расписания. "
+                     "При равных баллах место общее. Нажмите на участника, чтобы открыть профиль.")]
+            rows = []
+            for index,item in enumerate(result[:activity.PAGE],page*activity.PAGE+1):
+                rows.append([(f"Участник {index} · баллы {item['points']}",f"tg://user?id={item['uid']}")])
+            if not rows:
+                lines.append(rich("За этот период участников с баллами нет."))
+            rows += [self.arrows(page,page*activity.PAGE+len(result),activity.PAGE,
+                                 lambda n:("stats",days,n)),[btn("‹ К сводке","stats",days)]]
+            return Screen(join(lines,"\n\n"),rows,expected,protected=True)
+        lines = [bold(f"📊 Статистика · {label}"),
+                 rich(bold(f"Пользовались ботом — {result['active']}"),
+                      f"\nИз них запрашивали расписание — {result['readers']}")]
+        if days>1:
+            lines.append(rich(bold("Возвращались в другие дни"),
+                              f"\nК боту — {result['returning']}"
+                              f"\nК расписанию — {result['repeat_readers']}"))
+        lines.append(rich(f"Обращений — {result['requests']}\nИз них к расписанию — {result['schedule']}"))
+        if result["features"]:
+            lines.append(rich(bold("Все обращения по разделам"),"\n",
+                "\n".join(f"{activity.SECTIONS[r['feature']]} · {r['n']}" for r in result["features"])))
+        if result["daily"]:
+            lines.append(rich(bold("По дням · люди / расписание / запросы"),"\n",
+                "\n".join(f"{date.fromisoformat(r['day']):%d.%m} · {r['active']} / {r['readers']} / {r['requests']}"
+                          for r in result["daily"])))
+        lines.append(rich(f"Профилей сейчас — {result['profiles']}\nПодписки — {result['subscribed']} · "
+                          f"блокировки — {result['blocked']}"))
+        lines.append(italic("Каждый человек учитывается один раз за период. По Москве, включая сегодня. "
+                            "Регистрация, меню и /stats не считаются. "
+                            "В суммах по разделам остаются обращения удалённых профилей."))
+        rows = [[btn(("✓ " if n==days else "")+title,"stats",n) for n,title in activity.PERIODS.items()],
+                [btn("Участники зачёта","stats",days,0)],[btn("‹ Меню","home")]]
+        return Screen(join(lines,"\n\n"),rows,expected,protected=True)
 
     async def enrollment(self,profile,expected,route,args,today):
         groups = await self.call("available",today.isoformat())
@@ -182,6 +261,9 @@ class Screens:
             target = next((g for g in groups if g["id"]==args[0]),None)
             if target:
                 note = italic("Фильтры прежней группы сохранятся. Уведомления для новой группы будут выключены.") if profile else Rich()
+                if not profile and self.stats_admin_id:
+                    note = italic("Зачёт активности включён по умолчанию. Баллы и ссылку на профиль "
+                                  "видит только администратор. Отключить можно в «Профиле» → «Учёт активности».")
                 return Screen(panel(f"🎓 Выбрать {target['name']}?",note),
                               [[btn("Подтвердить","edit",("group",target["id"],target["catalog_rev"]),("home",))],
                                [btn("‹ Назад","group",target["course"],0)]],expected)
@@ -602,6 +684,8 @@ class Controller:
         from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, InputMediaPhoto
         from telegram.constants import ParseMode
         from telegram.error import BadRequest
+        if screen.protected and uid!=self.screens.stats_admin_id:
+            raise Stale()
         actions = [action for row in screen.buttons for _,action in row if isinstance(action,tuple)]
         nonce = self.buttons.add(uid,actions,screen.expected)
         entry = self.buttons.screens[nonce]
@@ -627,12 +711,15 @@ class Controller:
         kwargs = {"text":screen.text.clip(MESSAGE_BUDGET).html(),"parse_mode":ParseMode.HTML,
                   "reply_markup":keyboard,
                   "link_preview_options":LinkPreviewOptions(is_disabled=True)}
+        if screen.protected and (query is None or not query.message.has_protected_content):
+            entry.message_id = (await self.bot.send_message(uid,protect_content=True,**kwargs)).message_id
+            return
         if query is not None and not getattr(query.message,"photo",None):
             try:
                 await query.edit_message_text(**kwargs)
                 ident = query.message.message_id
             except BadRequest:
-                ident = (await self.bot.send_message(uid,**kwargs)).message_id
+                ident = (await self.bot.send_message(uid,protect_content=screen.protected,**kwargs)).message_id
         else:
             ident = (await self.bot.send_message(uid,**kwargs)).message_id
             if query is not None:
@@ -675,6 +762,7 @@ class Controller:
                     pass
             return
         try:
+            track = True
             if query:
                 await query.answer()
                 _,action,expected = self.buttons.access(uid,query.message.message_id,query.data)
@@ -689,6 +777,8 @@ class Controller:
                         return await self.display(uid,Screen(panel("Настройки временно недоступны",
                            italic("Попробуйте чуть позже.")),[[btn("‹ Меню","home")]],expected),query)
                     edit,action = action[1:]
+                    if edit[0]=="activity" and self.screens.stats_admin_id is None:
+                        raise Stale()
                     changed = await self.screens.call("edit",uid,expected,edit,update.update_id,int(time.time()))
                     self.buttons.invalidate(uid)
                     if changed and edit[0]=="delete":
@@ -704,10 +794,16 @@ class Controller:
                 message = update.message
                 if not message or not message.text or len(message.text)>256:
                     return
-                command = message.text.split()[0].split("@")[0]
+                parts = message.text.split()
+                if not parts:
+                    return
+                command = parts[0].split("@")[0]
+                if command=="/stats" and uid!=self.screens.stats_admin_id:
+                    return
                 if uid in self.jobs:
                     self.jobs[uid].cancel()
-                action = self.COMMANDS.get(command,("home",))
+                action = ("stats",) if command=="/stats" else self.COMMANDS.get(command,("home",))
+                track = command in self.COMMANDS
                 if self.can_write():
                     await self.screens.call("touch",uid,int(time.time()))
                     if command=="/start":
@@ -715,6 +811,11 @@ class Controller:
                         if profile and profile["blocked"]:
                             await self.screens.call("edit",uid,revision(profile),("unblock",None,None),
                                                     update.update_id,int(time.time()))
+            admin = self.screens.stats_admin_id
+            if track and admin is not None and self.can_write():
+                feature = activity.section(action)
+                if feature:
+                    await self.screens.call(activity.record,uid,feature,update.update_id,int(time.time()))
             if action[0] in ("sheet","day","week","exams","download"):
                 profile = await self.screens.call("profile",uid)
                 if profile and profile["display_mode"]=="table":

@@ -295,7 +295,8 @@ async def telegram_worker(db,refresh,settings,token,write_allowed,heartbeat):
         entry.message_id = message.message_id
         return Outcome("ok",message_id=message.message_id)
 
-    ui = Controller(bot,Screens(db,refresh.status,settings.contact,getattr(refresh,"pdf_links",None)),write_allowed,
+    ui = Controller(bot,Screens(db,refresh.status,settings.contact,getattr(refresh,"pdf_links",None),
+                                getattr(settings,"stats_admin_id",None)),write_allowed,
                     settings.allowed_user_ids,settings.pilot_username)
     while True:
         try:

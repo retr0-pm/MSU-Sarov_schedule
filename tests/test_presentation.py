@@ -137,7 +137,7 @@ class DisplayMigration(unittest.TestCase):
             store.db.execute("PRAGMA user_version=1")
             store.close()
             store=Store(database)
-            self.assertEqual(store.scalar("PRAGMA user_version"),4)
+            self.assertEqual(store.scalar("PRAGMA user_version"),5)
             profile=store.profile(12)
             self.assertEqual(profile["display_mode"],"compact")
             self.assertEqual(profile["notify"],1)
