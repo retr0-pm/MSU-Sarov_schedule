@@ -19,8 +19,15 @@ def issues_for(state, now):
         issues.append("writes suspended or database disk low")
     if any(feed["status"] in ("error", "quarantine", "pending") for feed in feeds):
         issues.append("source needs attention")
+    if state.get("exam_discovery_failed"):
+        issues.append("exam discovery failed")
     if "pdf_mode" in state and now - (state.get("exam_discovery_checked_at") or started) > 26 * 3600:
         issues.append("exam discovery stale")
+    for statuses, attempted_at in state.get("api_courses", {}).values():
+        if any(value not in ("unchanged", "promoted", "unpublished") for value in statuses):
+            issues.append("course API import incomplete")
+        if now - attempted_at > state.get("api_interval", 3600) + 1800:
+            issues.append("course API import stale")
     for source, max_age in (("api", state.get("api_interval", 3600) + 1800), ("exam", 26 * 3600)):
         records = [feed for feed in feeds if feed["source"] == source
                    and feed["status"] not in ("unpublished", "links_only")]

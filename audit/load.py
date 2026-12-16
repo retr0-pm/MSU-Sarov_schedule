@@ -134,6 +134,7 @@ async def bench(n, groups):
             sent, times, under_load = set(), [], []
 
             async def fake(uid, body):
+                assert await db("delivery_profile", uid)
                 assert uid not in sent and "101 → 202" in body
                 sent.add(uid)
                 times.append(clock())

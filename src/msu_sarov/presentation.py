@@ -338,6 +338,9 @@ def changes_message(parts):
             else:
                 instant = bold(event_time(after))
             lines = [bold(after["title"]),instant]
+            for field in ("teacher_text", "subgroup"):
+                if before[field] == after[field] and after[field]:
+                    lines.append(rich(CHANGE_FIELDS[field], " · ", shorten(change_value(field, after), 120)))
             for field,label in CHANGE_FIELDS.items():
                 if before[field]==after[field] or moved and field in ("day","start_min","end_min"):
                     continue

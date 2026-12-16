@@ -12,7 +12,8 @@ from datetime import datetime
 from pathlib import Path
 
 from . import diff
-from .model import MOSCOW, InvalidSource, digest, key, teachers
+from .model import MOSCOW, InvalidSource, canonical, digest, key, teachers
+from .source import subject
 
 
 EVENT_COLS = ("snap","eid","gid","day","subject","variant","slot","start_min","end_min","title",
@@ -54,7 +55,7 @@ class Store:
         self.db.executescript("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; "
                               "PRAGMA busy_timeout=5000; PRAGMA cache_size=-4096;")
         version = self.scalar("PRAGMA user_version")
-        migrations = ("001.sql","002.sql")
+        migrations = ("001.sql","002.sql","003.sql")
         if version > len(migrations):
             raise RuntimeError("unsupported schema version")
         directory = Path(__file__).with_name("migrations")
@@ -93,10 +94,10 @@ class Store:
                 self.db.execute("UPDATE feeds SET status=?,attempted_at=? WHERE id=?",
                                 (status,now,row["id"]))
 
-    def status(self, feed, value, now, token=None, since=None):
-        self.db.execute("""UPDATE feeds SET status=?,attempted_at=?,pending_hash=?,pending_since=?,
+    def status(self, feed, value, now, token=None, since=None, basis=None):
+        self.db.execute("""UPDATE feeds SET status=?,attempted_at=?,pending_hash=?,pending_since=?,pending_basis=?,
                            checked_at=CASE WHEN ?='ok' THEN ? ELSE checked_at END WHERE id=?""",
-                        (value,now,token,since,value,now,feed))
+                        (value,now,token,since,basis,value,now,feed))
 
     def group_ids(self, segment, seconds):
         self.db.execute("""INSERT INTO courses VALUES (?,?) ON CONFLICT(id)
@@ -175,7 +176,11 @@ class Store:
         seconds = int(now.timestamp())
         self.db.execute("INSERT OR IGNORE INTO courses VALUES(?,?)",(segment.course,seconds))
         feed = self.feed_id(segment)
-        old_id = self.scalar("SELECT snap FROM heads WHERE feed=?",(feed,))
+        head = self.rows("""SELECT s.id,s.parser_rev,s.semantic_hash FROM snapshots s
+                           JOIN heads h ON h.snap=s.id WHERE h.feed=?""",(feed,))
+        old_id = head[0]["id"] if head else None
+        parser_rev = 2 if segment.source == "api" else 1
+        parser_changed = bool(head and head[0]["parser_rev"] != parser_rev)
         if accept is not None and accept[0] != feed:
             return feed,"skipped"
         old_coverage = defaultdict(set)
@@ -185,9 +190,12 @@ class Store:
         groups = self.group_ids(segment,seconds)
         missing_group = bool(old_coverage.keys()-groups.values())
         new = defaultdict(list)
+        calibration = []
         for draft in sorted(segment.events,key=lambda e:(e.prefix,e.day,e.title_key,e.branch,e.locator)):
             row = self._catalog(groups[draft.prefix],draft,seconds)
             new[row["gid"]].append(row)
+            if parser_changed:
+                calibration.append((draft, row))
         old = defaultdict(list)
         for row in self.rows("SELECT * FROM events WHERE snap=? ORDER BY fingerprint,eid",(old_id,)):
             old[row["gid"]].append(row)
@@ -195,13 +203,28 @@ class Store:
             entries.sort(key=lambda e:(e["fingerprint"],e["external"] or "",e["locator"]))
         value = digest([sorted(groups.values()),sorted(segment.days),
                         sorted((e["gid"],e["fingerprint"]) for rows in new.values() for e in rows)])
-        if old_id is not None and value == self.scalar(
-                "SELECT semantic_hash FROM snapshots WHERE id=?",(old_id,)):
+        candidate_hash = digest([feed, old_id, parser_rev, value, segment.marker,
+                                 sorted(segment.days.items()), sorted((g.prefix,g.name,g.department) for g in segment.groups),
+                                 segment.document_url])
+        current = self.rows("SELECT pending_hash,pending_since,pending_basis FROM feeds WHERE id=?",(feed,))[0]
+        accepted = accept == (feed,candidate_hash) and current["pending_hash"] == candidate_hash
+        if accept is not None and not accepted:
             self.db.execute("ROLLBACK TO candidate")
             self.db.execute("RELEASE candidate")
+            return feed,"skipped"
+        if head and not parser_changed and value == head[0]["semantic_hash"]:
+            self.db.execute("ROLLBACK TO candidate")
+            self.db.execute("RELEASE candidate")
+            if segment.document_url is not None:
+                self.db.execute("UPDATE feeds SET document_url=? WHERE id=?",(segment.document_url,feed))
             self.status(feed,"ok",seconds)
             return feed,"unchanged"
-        quarantine, confirmation = missing_group, False
+        # PDF coverage is inferred from extrema. An omitted future edge is not a cancellation.
+        today = now.astimezone(MOSCOW).date().isoformat()
+        lost_pdf_day = segment.source == "exam" and any(
+            day >= today and day not in segment.days for days in old_coverage.values() for day in days
+        )
+        quarantine, confirmation = missing_group or lost_pdf_day, False
         plans = {}
         token_data = []
         for gid in groups.values():
@@ -216,21 +239,20 @@ class Store:
                 plans[gid] = (delta,duplicates)
             confirmation |= confirm
             quarantine |= large
-        token = digest([feed,old_id,sorted(token_data),missing_group])
-        current = self.rows("SELECT pending_hash,pending_since,status FROM feeds WHERE id=?",(feed,))[0]
-        accepted = accept == (feed,token) and current["pending_hash"] == token
-        if quarantine and not accepted or confirmation and not accepted and (
-                current["pending_hash"] != token or current["pending_since"] is None
-                or seconds-current["pending_since"] < 600):
+        basis = digest([feed,old_id,sorted(token_data)])
+        repeated = current["pending_basis"] == basis and current["pending_since"] is not None
+        if not accepted and (quarantine or confirmation and (
+                not repeated or seconds-current["pending_since"] < 600)):
             self.db.execute("ROLLBACK TO candidate")
             self.db.execute("RELEASE candidate")
             status = "quarantine" if quarantine else "pending"
-            self.status(feed,status,seconds,token,current["pending_since"] if
-                        current["pending_hash"] == token else seconds)
+            self.status(feed,status,seconds,candidate_hash,
+                        current["pending_since"] if repeated and not quarantine else seconds,
+                        basis if not quarantine else None)
             return feed,status
         self.db.execute("RELEASE candidate")
         snap = self.db.execute("""INSERT INTO snapshots(feed,verified_at,semantic_hash,marker,parser_rev)
-          VALUES(?,?,?,?,1)""",(feed,seconds,value,segment.marker)).lastrowid
+          VALUES(?,?,?,?,?)""",(feed,seconds,value,segment.marker,parser_rev)).lastrowid
         self.db.executemany("INSERT INTO coverage VALUES(?,?,?,?,?,?,?)",
                             ((snap,feed,segment.course,segment.term.year,gid,day,h)
                              for gid in groups.values() for day,h in segment.days.items()))
@@ -251,10 +273,18 @@ class Store:
                                     (snap,row["eid"],tid,1 if row["mode"]=="online" else None))
         self.db.execute("""INSERT INTO heads VALUES(?,?) ON CONFLICT(feed)
                         DO UPDATE SET snap=excluded.snap""",(feed,snap))
+        if segment.document_url is not None:
+            self.db.execute("UPDATE feeds SET document_url=? WHERE id=?",(segment.document_url,feed))
         self.status(feed,"ok",seconds)
         self.db.executemany("UPDATE cohorts SET catalog_rev=catalog_rev+1 WHERE id=?",
                             ((gid,) for gid in groups.values()))
-        if not accepted:
+        if parser_changed:
+            self._carry_reclassified_rules(segment.course, calibration)
+            self.db.execute("""UPDATE outbox SET state='obsolete',updated=?
+                WHERE state IN ('ready','retry','leased') AND change_id IN (
+                    SELECT c.id FROM changes c JOIN snapshots s ON s.id=c.after_snap WHERE s.feed=?
+                )""",(seconds,feed))
+        if not accepted and not parser_changed:
             for gid,(delta,duplicates) in plans.items():
                 identities = {e["locator"]:e["eid"] for e in new[gid]}
                 for change in delta:
@@ -262,6 +292,41 @@ class Store:
                         side["eid"] = identities[side["locator"]]
                 self._enqueue(gid,old_id,snap,delta,duplicates,seconds)
         return feed,"promoted"
+
+    def _carry_reclassified_rules(self, course, calibration):
+        """Carry exact one-to-one keys when an explicit family marker changes identity."""
+        old_to_new, new_to_old = defaultdict(set), defaultdict(set)
+        variants = defaultdict(set)
+        for draft, row in calibration:
+            family, title_key, _ = subject(draft.title, course, draft.kind)
+            old_id = self.scalar("SELECT id FROM subjects WHERE gid=? AND family=? AND title_key=?",
+                                 (row["gid"],family,title_key))
+            if old_id is None:
+                continue
+            old_to_new[old_id].add(row["subject"])
+            new_to_old[row["subject"]].add(old_id)
+            if old_id != row["subject"] and family == "regular":
+                branch = canonical([key(draft.subgroup),sorted(map(key,teachers(draft.teacher_text))) or ["unknown"]])
+                old_variant = self.scalar("SELECT id FROM variants WHERE subject=? AND branch=?", (old_id,branch))
+                if old_variant is not None:
+                    for prior in self.rows(
+                            "SELECT id FROM variants WHERE subject=? AND json_extract(branch,'$[0]')=?",
+                            (old_id,key(draft.subgroup))):
+                        variants[row["variant"]].add(prior["id"])
+        for old_id, targets in old_to_new.items():
+            if len(targets) != 1:
+                continue
+            target = next(iter(targets))
+            if old_id == target or len(new_to_old[target]) != 1:
+                continue
+            self.db.execute("""INSERT OR IGNORE INTO subject_rules
+                SELECT uid,? FROM subject_rules WHERE subject=?""",(target,old_id))
+            for variant in self.rows("SELECT id FROM variants WHERE subject=?",(target,)):
+                ids = variants[variant["id"]]
+                if len(ids) == 1:
+                    self.db.execute("""INSERT OR IGNORE INTO variant_rules
+                        SELECT uid,?,enabled FROM variant_rules WHERE variant=?""",
+                        (variant["id"],next(iter(ids))))
 
     def _enqueue(self,gid,old_id,snap,delta,duplicates,now):
         change = self.db.execute("INSERT INTO changes(gid,before_snap,after_snap,delta,created) VALUES(?,?,?,?,?)",
@@ -296,6 +361,16 @@ class Store:
         # A retired binding carries no Telegram ID and cannot be reclaimed by username.
         self.db.execute("INSERT OR REPLACE INTO service_state VALUES('pilot_uid',0)")
         self.db.execute("DELETE FROM service_state WHERE key='pilot_enroll_until'")
+
+    def delivery_profile(self, uid):
+        """Read the authorization boundary immediately before the Telegram request."""
+        profile = self.profile(uid)
+        if profile and profile["notify"] and not profile["blocked"] and self.scalar("""
+            SELECT 1 FROM outbox o JOIN changes c ON c.id=o.change_id
+            WHERE o.uid=? AND o.state='sending' AND o.rev=? AND c.gid=? LIMIT 1
+        """, (uid,profile["rev"],profile["gid"])):
+            return profile
+        return None
 
     def profile(self,uid):
         rows = self.rows("""SELECT u.*,c.name,c.course,c.catalog_rev,c.year,
@@ -345,7 +420,7 @@ class Store:
         return profile,result,counts,coverage
 
     def exam_documents(self,gid,lo,hi):
-        return self.rows("""SELECT DISTINCT f.scope, json_extract(e.raw_json,'$.document') AS url
+        return self.rows("""SELECT DISTINCT f.scope, coalesce(f.document_url,json_extract(e.raw_json,'$.document')) AS url
             FROM events e JOIN heads h USING(snap) JOIN feeds f ON f.id=h.feed
             WHERE e.gid=? AND f.source='exam' AND e.day BETWEEN ? AND ?
             ORDER BY f.scope,url LIMIT 20""",(gid,lo,hi))
@@ -434,6 +509,22 @@ class Store:
 
     def touch(self,uid,now):
         self.db.execute("UPDATE users SET touched=? WHERE uid=? AND touched<?",(now,uid,now-86400))
+
+    def verify_backup(self, path):
+        # The backup is a standalone SQLite file written by the backup API.
+        if path.stat().st_size == 0:
+            raise BackupError("daily backup is empty")
+        try:
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                if db.execute("PRAGMA user_version").fetchone()[0] != self.scalar("PRAGMA user_version"):
+                    raise BackupError("daily backup has unexpected schema version")
+                db.execute("SELECT rev FROM users LIMIT 0")
+                db.execute("SELECT state FROM outbox LIMIT 0")
+                if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                    raise BackupError("daily backup verification failed")
+        except sqlite3.Error as error:
+            self.check()
+            raise BackupError("daily backup cannot be read") from error
 
     def backup(self,path):
         target = Path(path)

@@ -23,6 +23,8 @@ jobs:
       - run: uv run --no-sync python research/replay.py
       - run: uv run --no-sync python audit/checks.py
       - run: uv run --no-sync python audit/release_checks.py
+      - run: uv run --no-sync python audit/contracts.py
+      - run: uv run --no-sync python audit/review_followup.py
   credential-scan:
     runs-on: ubuntu-latest
     steps:

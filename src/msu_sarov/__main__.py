@@ -97,13 +97,12 @@ async def async_main(args,settings):
                 raise ValueError("exam accept requires guarded PDF import")
             now = datetime.now(MOSCOW)
             if args.command=="accept" and args.source=="exam":
-                await refresh.session(now,(args.feed,args.hash))
+                results = await refresh.session(now,(args.feed,args.hash))
             else:
-                await refresh.api(now,(args.feed,args.hash) if args.command=="accept" else None)
+                results = await refresh.api(now,(args.feed,args.hash) if args.command=="accept" else None)
                 if args.command=="refresh":
                     await refresh.session(now)
-            if args.command=="accept" and await db("scalar","SELECT pending_hash FROM feeds WHERE id=?",
-                                                  (args.feed,)) is not None:
+            if args.command=="accept" and (args.feed,"promoted") not in results:
                 raise RuntimeError("candidate not accepted")
         finally:
             await db.close()

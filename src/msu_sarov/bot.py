@@ -273,11 +273,15 @@ class Screens:
         now = datetime.now(MOSCOW)
         if session:
             rendered = {(e["day"], e["source"]) for e in events}
-            coverage = [row for row in coverage if row["source"] == "exam"
+            coverage = [row for row in coverage if row["source"] == "exam" or row["status"] in ("error", "pending", "quarantine")
                         or (row["day"], row["source"]) in rendered]
         footer = freshness(coverage, now)
         if session:
-            footer = join((italic("ℹ️ Сверяйте даты и время с официальной ведомостью."),footer))
+            api_warning = Rich()
+            if self.status.get((profile["course"], None)) == "error" and not any(
+                    row["source"] == "api" and row["status"] == "error" for row in coverage):
+                api_warning = italic("🟠 Зачёты и консультации из расписания МГУ могут быть неполными.")
+            footer = join((italic("ℹ️ Сверяйте даты и время с официальной ведомостью."),api_warning,footer))
         text,index,total = timetable_page(join((heading,italic(subtitle))),blocks,footer,page)
         selected = lo.isoformat() if not session else 0
         rows = [self.arrows(index,total,1,lambda n:(route,selected,n))]

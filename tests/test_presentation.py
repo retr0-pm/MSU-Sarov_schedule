@@ -132,10 +132,12 @@ class DisplayMigration(unittest.TestCase):
             queue=store.rows("SELECT uid,rev,state FROM outbox ORDER BY id")
             self.assertTrue(queue)
             store.db.execute("ALTER TABLE users DROP COLUMN display_mode")
+            store.db.execute("ALTER TABLE feeds DROP COLUMN pending_basis")
+            store.db.execute("ALTER TABLE feeds DROP COLUMN document_url")
             store.db.execute("PRAGMA user_version=1")
             store.close()
             store=Store(database)
-            self.assertEqual(store.scalar("PRAGMA user_version"),2)
+            self.assertEqual(store.scalar("PRAGMA user_version"),3)
             profile=store.profile(12)
             self.assertEqual(profile["display_mode"],"compact")
             self.assertEqual(profile["notify"],1)
@@ -160,7 +162,7 @@ class ScreenPresentation(unittest.IsolatedAsyncioTestCase):
                 lesson(day="2027-01-09",kind="credit",slot=None,end_min=None,source="exam")]
         async def call(op,*args):
             if op=="view":
-                profile={"gid":1,"name":"Группа <1>","rev":0,"catalog_rev":0,"display_mode":"compact"}
+                profile={"gid":1,"course":1,"name":"Группа <1>","rev":0,"catalog_rev":0,"display_mode":"compact"}
                 return profile,rows,{r["day"]:1 for r in rows},[]
             self.assertEqual(op,"exam_documents")
             return [{"scope":"winter:01","url":"https://sarov.msu.ru/media/10/exams.pdf"},

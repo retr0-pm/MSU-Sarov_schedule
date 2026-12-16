@@ -97,6 +97,22 @@ def other_source_changed(store, row, parts, excluded, overrides):
     return False
 
 
+def same_projection(store, gid, older, newer, excluded, overrides, today):
+    """Prove that a gap in the user's outbox did not affect their future view."""
+    coverage = {older: set(), newer: set()}
+    counts = {older: Counter(), newer: Counter()}
+    for row in store.rows("SELECT snap,day FROM coverage WHERE gid=? AND snap IN (?,?) AND day>=?",
+                          (gid,older,newer,today)):
+        coverage[row["snap"]].add(row["day"])
+    if not coverage[older] or coverage[older] != coverage[newer]:
+        return False
+    for row in store.rows("""SELECT snap,subject,variant,fingerprint FROM events
+                            WHERE gid=? AND snap IN (?,?) AND day>=?""", (gid,older,newer,today)):
+        if diff.visible(row, excluded, overrides):
+            counts[row["snap"]][row["fingerprint"]] += 1
+    return counts[older] == counts[newer]
+
+
 def claim(store,now,inflight=()):
     with store.transaction():
         if (store.scalar("SELECT value FROM service_state WHERE key='pause_until'") or 0)>now:
@@ -124,11 +140,17 @@ def claim(store,now,inflight=()):
         chain = store.rows(JOIN+""" WHERE o.uid=? AND o.rev=? AND s.feed=? AND c.before_snap>=?
                          AND o.state IN ('ready','retry') ORDER BY c.after_snap""",
                            (uid,first["rev"],first["feed"],first["before_snap"]))
-        # Use the uninterrupted tail ending at the current head.
+        excluded, overrides = store.rules(uid)
+        cutoff = datetime.fromtimestamp(now, MOSCOW)
+        today = cutoff.date().isoformat()
+        # A gap is safe only when that group's effective projection is unchanged.
         tail = []
         expected = first["head"]
         for row in reversed(chain):
-            if row["after_snap"] != expected or row["created"]<now-86400:
+            if row["created"] < now - 86400:
+                break
+            if row["after_snap"] != expected and not same_projection(
+                    store, row["gid"], row["after_snap"], expected, excluded, overrides, today):
                 break
             tail.append(row)
             expected = row["before_snap"]
@@ -148,8 +170,6 @@ def claim(store,now,inflight=()):
         if any(row["attempt"]>=8 for row in tail):
             mark(tail,"dead")
             return None
-        excluded,overrides = store.rules(uid)
-        cutoff = datetime.fromtimestamp(now, MOSCOW)
         projected = []
         for row in tail:
             delta, duplicates = json.loads(row["delta"])
@@ -173,7 +193,7 @@ def complete(store,job,outcome,now):
     with store.transaction():
         code = outcome.code
         states = {"ok":"sent","connect":"retry","rate_limited":"retry","forbidden":"dead",
-                  "bad_request":"dead","auth":"dead","unknown":"unknown"}
+                  "bad_request":"dead","auth":"dead","unknown":"unknown","obsolete":"obsolete"}
         delay = 0
         if code=="rate_limited":
             delay = max(1,outcome.retry_after)+random.randint(0,2)

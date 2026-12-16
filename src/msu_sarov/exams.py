@@ -181,7 +181,7 @@ def parse_pages(pages, course, groups, terms, body, document_url=None):
     marker = hashlib.sha256(body).hexdigest()
     coverage = {(first+timedelta(days=n)).isoformat():marker for n in range((last-first).days+1)}
     return Segment(course,term,marker,tuple(sorted(used,key=lambda g:g.prefix)),
-                   coverage,tuple(events),"exam",season+":"+program)
+                   coverage,tuple(events),"exam",season+":"+program,document_url)
 
 
 def worker_is_limited(cgroup=Path("/proc/self/cgroup"), root=Path("/sys/fs/cgroup")):

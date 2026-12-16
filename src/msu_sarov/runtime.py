@@ -51,7 +51,7 @@ class Database:
 
 
 class Refresh:
-    def __init__(self,db,pdf_socket,pdf_mode="links"):
+    def __init__(self,db,pdf_socket,pdf_mode="links",heartbeat=None):
         self.db = db
         self.client = Client()
         self.status = {}
@@ -63,9 +63,11 @@ class Refresh:
         self.pdf_links = {}
         self.exam_discovery_checked_at = None
         self.lock = asyncio.Lock()
+        self.heartbeat = {} if heartbeat is None else heartbeat
 
     async def api(self,now,accept=None):
         monday = now.date()-timedelta(days=now.weekday())
+        applied = []
         async with self.lock:
             if time.monotonic()>=self.discovery_at:
                 try:
@@ -77,6 +79,9 @@ class Refresh:
                     self.courses = self.courses or tuple(r["id"] for r in previous) or (1,2)
                     self.discovery_at = time.monotonic()+3600
                     LOG.warning("discovery_failed")
+            attempts = self.heartbeat.setdefault("api_courses", {})
+            for course in attempts.keys() - set(self.courses):
+                del attempts[course]
             for course in self.courses:
                 try:
                     segments,status = await asyncio.to_thread(collect,self.client,course,monday)
@@ -88,12 +93,21 @@ class Refresh:
                         if period[0]==course:
                             del self.status[period]
                     self.status.update({(course,day):state for day,state in status.items()})
-                    LOG.info("course=%d states=%s",course,[s for _,s in results])
+                    applied.extend(results)
+                    states = [state for _, state in results]
+                    if accept is None:
+                        attempts[course] = [states or ["unpublished"], int(time.time())]
+                    LOG.info("course=%d states=%s",course,states)
                 except (InvalidSource,SourceUnavailable,UnicodeError):
                     await self.db("state",course,"api","error",int(now.timestamp()))
+                    if accept is None:
+                        self.status[(course,None)] = "error"
+                        attempts[course] = [["error"], int(time.time())]
                     LOG.warning("course=%d refresh_rejected",course)
+        return applied
 
     async def session(self,now,accept=None):
+        applied = []
         async with self.lock:
             seconds = int(now.timestamp())
             seen = {}
@@ -105,13 +119,16 @@ class Refresh:
                 for course, url in links[:20]:
                     self.pdf_links.setdefault(course, []).append(url)
                 self.exam_discovery_checked_at = seconds
+                self.heartbeat["exam_discovery_failed"] = False
             except (InvalidSource,SourceUnavailable,UnicodeError):
                 links = []
+                self.heartbeat["exam_discovery_failed"] = True
                 LOG.warning("exam_discovery_failed")
             if self.pdf_mode == "links":
                 for course in courses:
-                    await self.db("state", course["id"], "exam", "links_only", seconds)
-                return
+                    state = "error" if self.heartbeat["exam_discovery_failed"] else "links_only"
+                    await self.db("state", course["id"], "exam", state, seconds)
+                return applied
             feed_counts = {}
             for course,url in links[:20]:
                 try:
@@ -135,6 +152,7 @@ class Refresh:
                     continue
                 try:
                     feed,status = await self.db("publish",segments[0],now,accept)
+                    applied.append((feed,status))
                     seen.setdefault(scope[0],[]).append(feed)
                     LOG.info("course=%d exam_state=%s",scope[0],status)
                 except InvalidSource:
@@ -142,6 +160,7 @@ class Refresh:
             if accept is None:
                 for course in courses:
                     await self.db("state",course["id"],"exam","error",seconds,seen.get(course["id"],[]))
+        return applied
 
     async def scheduled(self,settings,write_allowed,heartbeat):
         attempted = await self.db("scalar","SELECT max(attempted_at) FROM feeds WHERE source='api'")
@@ -188,16 +207,6 @@ class Refresh:
             directory_stat = os.fstat(fd)
             if directory_stat.st_uid != owner or directory_stat.st_mode & 0o077:
                 raise BackupError("backup directory must be private")
-            now = time.time()
-            for name in os.listdir(fd):
-                if not (BACKUP_NAME.fullmatch(name) or BACKUP_TEMP.fullmatch(name)):
-                    continue
-                entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                if not stat.S_ISREG(entry.st_mode) or entry.st_uid != owner or entry.st_nlink != 1:
-                    continue
-                ttl = 86400 if BACKUP_TEMP.fullmatch(name) else BACKUP_RETENTION
-                if now - entry.st_mtime >= ttl:
-                    os.unlink(name, dir_fd=fd)
             try:
                 entry = os.stat(with_backup.name, dir_fd=fd, follow_symlinks=False)
             except FileNotFoundError:
@@ -205,6 +214,17 @@ class Refresh:
                 entry = os.stat(with_backup.name, dir_fd=fd, follow_symlinks=False)
             if not stat.S_ISREG(entry.st_mode) or entry.st_uid != owner or entry.st_nlink != 1 or entry.st_mode & 0o077:
                 raise BackupError("daily backup must be a private regular file")
+            await self.db("verify_backup", with_backup)
+            now = time.time()
+            for name in os.listdir(fd):
+                if not (BACKUP_NAME.fullmatch(name) or BACKUP_TEMP.fullmatch(name)):
+                    continue
+                old = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISREG(old.st_mode) or old.st_uid != owner or old.st_nlink != 1:
+                    continue
+                ttl = 86400 if BACKUP_TEMP.fullmatch(name) else BACKUP_RETENTION
+                if now - old.st_mtime >= ttl:
+                    os.unlink(name, dir_fd=fd)
             return int(entry.st_mtime)
         finally:
             os.close(fd)
@@ -248,7 +268,9 @@ async def telegram_worker(db,refresh,settings,token,write_allowed,heartbeat):
             return Outcome("bad_request")
         from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
         controller = ui
-        profile = await db("profile", uid)
+        profile = await db("delivery_profile", uid)
+        if profile is None or not write_allowed():
+            return Outcome("obsolete")
         nonce = controller.buttons.add(uid, (("week", 0, 0),), revision(profile))
         entry = controller.buttons.screens[nonce]
         try:
@@ -329,8 +351,8 @@ async def telegram_worker(db,refresh,settings,token,write_allowed,heartbeat):
 async def run(settings,token,stop):
     db = Database()
     await db.open(settings.database)
-    refresh = Refresh(db,settings.pdf_socket,settings.pdf_mode)
     heartbeat = {"started":int(time.time())}
+    refresh = Refresh(db,settings.pdf_socket,settings.pdf_mode,heartbeat)
 
     def write_allowed():
         return (datetime.now(MOSCOW).year>=2026 and

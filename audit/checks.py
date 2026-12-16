@@ -349,6 +349,9 @@ class Controls(unittest.TestCase):
         )
 
         self.enroll()
+        self.edit(1, "notify", None, True)
+        self.change()
+        self.assertIsNotNone(delivery.claim(self.db, T+31))
         settings = SimpleNamespace(
             allowed_user_ids=None,
             pilot_username=None,
