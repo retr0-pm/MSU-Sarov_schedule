@@ -34,6 +34,7 @@ class Usage(unittest.TestCase):
     def test_calendar_boundaries_counts_replay_and_points(self):
         db = self.db
         midnight = int(datetime(2027,1,1,tzinfo=MOSCOW).timestamp())
+        db.edit(1,revision(db.profile(1)),("activity","awards","summary"),29,T)
         activity.record(db,1,"day",30,midnight-5)
         db.edit(1,revision(db.profile(1)),("activity","summary","awards"),31,T)
         for uid,kind,seq,seconds in ((1,"day",32,-3),(1,"week",33,-2),(1,"day",34,1),
@@ -65,6 +66,7 @@ class Usage(unittest.TestCase):
     def test_withdrawal_and_deletion_do_not_restore_history(self):
         db = self.db
         rev = revision(db.profile(1))
+        db.edit(1,rev,("activity","awards","summary"),9,T)
         activity.record(db,1,"day",1,T)
         db.edit(1,rev,("activity","summary","awards"),10,T)
         self.assertFalse(activity.report(db,T,1,0))
@@ -93,12 +95,31 @@ class Usage(unittest.TestCase):
                 db.db.executescript("DROP TABLE activity_choices; DROP TABLE activity_features; "
                                     "DROP TABLE activity_days; PRAGMA user_version=4;")
             with closing(Store(file)) as db:
-                self.assertEqual(db.profile(1)["activity"],"summary")
+                self.assertEqual(db.profile(1)["activity"],"awards")
                 activity.record(db,1,"week",22,T)
             with closing(Store(file)) as db:
                 activity.record(db,1,"week",22,T+1)
                 self.assertEqual(activity.report(db,T,7)["requests"],1)
+                self.assertEqual(activity.report(db,T,7,0),[{"uid":1,"points":1}])
                 db.check(thorough=True)
+
+    def test_existing_choices_preserved_without_retroactive_points(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp)/"test.db"
+            with closing(Store(file)) as db:
+                enroll(db)
+                # Existing v5 profile with summary-only history and no explicit preference.
+                db.db.execute("INSERT INTO activity_days VALUES(1,?,2,2,0)",(activity.window(T,1)[1],))
+                for uid,choice in ((2,"summary"),(3,"off")):
+                    db.db.execute("INSERT INTO activity_choices VALUES(?,?)",(uid,choice))
+            with closing(Store(file)) as db:
+                self.assertEqual(activity.report(db,T,7,0),[])
+                for uid,choice in ((1,"awards"),(2,"summary"),(3,"off")):
+                    self.assertEqual(db.profile(uid)["activity"],choice)
+                    activity.record(db,uid,"week",100+uid,T+86400)
+                self.assertEqual(activity.report(db,T+86400,7,0),[{"uid":1,"points":1}])
+                self.assertEqual(activity.report(db,T+86400,1)["active"],2)
+                self.assertEqual(db.scalar("SELECT count(*) FROM activity_choices"),2)
 
     def test_only_numeric_admin(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -183,10 +204,10 @@ class PrivateStats(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Пользовались ботом — 3",message)
         self.assertIn("Из них запрашивали расписание — 2",message)
         self.assertIn("Обращений — 4",message)
-        self.assertEqual(activity.report(self.db,T,7,0),[])
+        self.assertEqual(activity.report(self.db,T,7,0),[{"uid":1,"points":1},{"uid":3,"points":1}])
 
     async def test_eligible_participants_only(self):
-        self.db.edit(1,revision(self.db.profile(1)),("activity","summary","awards"),50,T)
+        self.db.edit(2,revision(self.db.profile(2)),("activity","awards","summary"),50,T)
         await self.send(1,"/today")
         await self.send(2,"/today")
         await self.send(3,"/stats")
@@ -194,6 +215,21 @@ class PrivateStats(unittest.IsolatedAsyncioTestCase):
         await self.send(3,callback=rows[1][0]["callback_data"])
         self.assertIn("tg://user?id=1",str(self.request.calls[-1]))
         self.assertNotIn("tg://user?id=2",str(self.request.calls[-1]))
+
+    async def test_default_notice_and_withdrawal(self):
+        await self.send(1,"/today")
+        self.assertIn("Зачёт включён",(await self.screens.open(1,("home",))).text.html())
+        await self.send(1,"/privacy")
+        async def click(label):
+            rows = self.request.calls[-1][1]["reply_markup"]["inline_keyboard"]
+            await self.send(1,callback=next(b["callback_data"] for row in rows for b in row
+                                            if b["text"]==label))
+        await click("Учёт активности")
+        self.assertIn("✓ Участвовать в зачёте",str(self.request.calls[-1]))
+        await click("Только сводка")
+        self.assertEqual(activity.report(self.db,T,1,0),[])
+        await self.send(1,"/start")
+        self.assertIn("Зачёт выключен",self.request.calls[-1][1]["text"])
 
     async def test_disabled_has_no_data_and_no_report(self):
         self.screens.stats_admin_id = None

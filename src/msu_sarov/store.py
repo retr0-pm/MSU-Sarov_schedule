@@ -383,9 +383,9 @@ class Store:
 
     def profile(self,uid):
         rows = self.rows("""SELECT u.*,c.name,c.course,c.catalog_rev,c.year,
-            coalesce((SELECT choice FROM activity_choices WHERE uid=u.uid),'summary') AS activity,
+            coalesce((SELECT choice FROM activity_choices WHERE uid=u.uid),?) AS activity,
             EXISTS(SELECT 1 FROM outbox o WHERE o.uid=u.uid AND o.state='unknown') as uncertain
-            FROM users u JOIN cohorts c ON c.id=u.gid WHERE uid=?""",(uid,))
+            FROM users u JOIN cohorts c ON c.id=u.gid WHERE uid=?""",(activity.DEFAULT_CHOICE,uid))
         return rows[0] if rows else None
 
     def available(self, today):

@@ -12,6 +12,7 @@ SECTIONS = {
 SCHEDULE = {"day","week","exams","course_table"}
 PERIODS = {1:"Сегодня",7:"7 дней",30:"30 дней"}
 PAGE = 8
+DEFAULT_CHOICE = "awards"
 
 
 def section(action):
@@ -43,8 +44,8 @@ def expire(store,now):
 def record(store,uid,feature,update_id,now):
     if feature not in SECTIONS:
         return
-    choice = store.scalar("""SELECT coalesce(a.choice,'summary') FROM users u
-        LEFT JOIN activity_choices a USING(uid) WHERE u.uid=? AND NOT u.blocked""",(uid,))
+    choice = store.scalar("""SELECT coalesce(a.choice,?) FROM users u
+        LEFT JOIN activity_choices a USING(uid) WHERE u.uid=? AND NOT u.blocked""",(DEFAULT_CHOICE,uid))
     if choice is None or choice == "off":
         return
     # Polling dispatches updates serially, before launching any asynchronous PNG job.
@@ -72,10 +73,10 @@ def report(store,now,days,page=None):
         if type(page) is not int or page < 0:
             raise ValueError("page")
         return store.rows("""SELECT d.uid,sum(score) AS points FROM activity_days d
-            JOIN users u USING(uid) JOIN activity_choices a USING(uid)
-            WHERE day BETWEEN ? AND ? AND a.choice='awards' AND NOT u.blocked
+            JOIN users u USING(uid) LEFT JOIN activity_choices a USING(uid)
+            WHERE day BETWEEN ? AND ? AND coalesce(a.choice,?)='awards' AND NOT u.blocked
             GROUP BY d.uid HAVING sum(score)>0 ORDER BY points DESC,d.uid LIMIT ? OFFSET ?""",
-            (*interval,PAGE+1,page*PAGE))
+            (*interval,DEFAULT_CHOICE,PAGE+1,page*PAGE))
     result = store.rows("""SELECT count(*) AS profiles,coalesce(sum(notify),0) AS subscribed,
         coalesce(sum(blocked),0) AS blocked FROM users""")[0]
     result.update(store.rows("""SELECT count(*) AS active,coalesce(sum(visits>1),0) AS "returning",
