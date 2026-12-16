@@ -1,0 +1,45 @@
+[Unit]
+Description=MSU Sarov Schedule
+After=network.target time-sync.target msu-schedule-pdf.socket
+Wants=msu-schedule-pdf.socket
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=msu-schedule
+Group=msu-schedule
+WorkingDirectory=/opt/msu-schedule/current
+ExecStart=/opt/msu-schedule/current/venv/bin/python -B -m msu_sarov --config /etc/msu-schedule/config.toml
+LoadCredential=telegram.token:/etc/msu-schedule/telegram.token
+StateDirectory=msu-schedule
+StateDirectoryMode=0700
+RuntimeDirectory=msu-schedule
+RuntimeDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=35
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryHigh=180M
+MemoryMax=256M
+CPUQuota=100%
+TasksMax=32
+LimitCORE=0
+LogRateLimitIntervalSec=60
+LogRateLimitBurst=60
+
+[Install]
+WantedBy=multi-user.target

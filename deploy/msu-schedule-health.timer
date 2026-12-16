@@ -1,0 +1,10 @@
+[Unit]
+Description=Check MSU Sarov Schedule health
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+Unit=msu-schedule-health.service
+
+[Install]
+WantedBy=timers.target
