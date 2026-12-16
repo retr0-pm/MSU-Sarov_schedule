@@ -103,16 +103,26 @@ def paginate_blocks(blocks,limit):
     if limit<2:
         raise ValueError("pagination budget")
     pages,buffer = [],Rich()
+    active_label = Rich()
     for block in blocks:
+        label, block = block if isinstance(block, tuple) else (Rich(), block)
         if not block.spans:
             continue
-        if buffer.spans and buffer.size+2+block.size>limit:
+        prefix = label if label != active_label else Rich()
+        if buffer.spans and join((buffer,prefix,block),"\n\n").size>limit:
             pages.append(buffer)
             buffer = Rich()
-        while block.size>limit:
-            piece,block = block.split(limit)
-            pages.append(piece)
-        buffer = join((buffer,block),"\n\n")
+        if not buffer.spans:
+            prefix = label
+        payload_limit = limit - (label.size + 2 if label.spans else 0)
+        if payload_limit < 2:
+            raise ValueError("pagination label")
+        while block.size>payload_limit:
+            piece,block = block.split(payload_limit)
+            pages.append(join((prefix,piece),"\n\n"))
+            prefix = label
+        buffer = join((buffer,prefix,block),"\n\n")
+        active_label = label
     if buffer.spans:
         pages.append(buffer)
     return pages or [italic("Расписание пока недоступно.")]
@@ -240,14 +250,16 @@ def lesson_card(group,session=False):
     return join(lines)
 
 
-def freshness(coverage,now,session=False):
+def freshness(coverage,now):
     stamp_values = [(line["source"],line["checked_at"],line["status"]) for line in coverage
-                    if line["checked_at"] is not None and (not session or line["source"]=="exam")]
+                    if line["checked_at"] is not None]
     if not stamp_values:
+        if coverage:
+            return italic("🟠 Свежесть расписания не подтверждена.")
         return Rich()
     stamp = min(old for _,old,_ in stamp_values)
     checked = datetime.fromtimestamp(stamp,MOSCOW)
-    if any(status!="ok" or now.timestamp()-old>(7200 if source=="api" else 100800)
+    if len(stamp_values) != len(coverage) or any(status!="ok" or now.timestamp()-old>(7200 if source=="api" else 100800)
            for source,old,status in stamp_values):
         return italic(f"🟠 Возможны изменения · последняя проверка {checked:%d.%m, %H:%M} МСК")
     if checked.date()==now.date():
@@ -267,11 +279,10 @@ def timetable_blocks(events,days,states,compact,show_days,session):
             local = date.fromisoformat(day)
             label = bold(f"{date_label(local)} · {WEEKDAYS[local.weekday()]}")
         if not items:
-            blocks.append(join((label,italic(states.get(day,"Расписание пока недоступно")))))
+            blocks.append((label, italic(states.get(day,"Расписание пока недоступно"))))
             continue
         cards = lesson_cards(items,compact and not session)
-        blocks.append(join((label,lesson_card(cards[0],session)),"\n\n"))
-        blocks.extend(lesson_card(card,session) for card in cards[1:])
+        blocks.extend((label, lesson_card(card,session)) for card in cards)
     return blocks
 
 
@@ -327,6 +338,9 @@ def changes_message(parts):
             else:
                 instant = bold(event_time(after))
             lines = [bold(after["title"]),instant]
+            for field in ("teacher_text", "subgroup"):
+                if before[field] == after[field] and after[field]:
+                    lines.append(rich(CHANGE_FIELDS[field], " · ", shorten(change_value(field, after), 120)))
             for field,label in CHANGE_FIELDS.items():
                 if before[field]==after[field] or moved and field in ("day","start_min","end_min"):
                     continue
@@ -337,8 +351,12 @@ def changes_message(parts):
             for title,items in (("Было" if ambiguous else "Убрано из вашего расписания",left),
                                 ("Стало" if ambiguous else "Добавлено в ваше расписание",right)):
                 for event in items:
-                    cards.append(join((italic(title),bold(event["title"]),bold(event_time(event)),
-                                       italic("📍 "+event["room"]) if event["room"] else Rich())).clip(900))
+                    lines = [italic(title), bold(shorten(event["title"], 290)), bold(event_time(event))]
+                    for field in ("teacher_text", "room", "subgroup", "kind", "mode", "notes"):
+                        if event[field] and not (field == "mode" and event[field] == "unspecified"):
+                            lines.append(rich(CHANGE_FIELDS[field], " · ",
+                                              shorten(change_value(field, event), 75)))
+                    cards.append(join(lines).clip(900))
     result = header
     for i,card in enumerate(cards):
         if result.size+card.size+85>MESSAGE_BUDGET:

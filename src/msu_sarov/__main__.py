@@ -32,6 +32,7 @@ class Settings:
     allowed_user_ids: frozenset[int] | None = None
     telegram_proxy: str | None = None
     pilot_username: str | None = None
+    pdf_mode: str = "links"
 
 
 def settings_from(path):
@@ -53,6 +54,9 @@ def settings_from(path):
             or not re.fullmatch(r"[A-Za-z0-9_]{5,32}",pilot_username)):
         raise ValueError("pilot username requires a closed allowlist")
     proxy = values.get("telegram_proxy")
+    pdf_mode = values.get("pdf_mode", "links")
+    if pdf_mode not in ("links", "guarded"):
+        raise ValueError("pdf_mode")
     if proxy is not None:
         match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})",proxy) if isinstance(proxy,str) else None
         if not match or int(match[1])>65535:
@@ -61,7 +65,7 @@ def settings_from(path):
                     values.get("pdf_socket","/run/msu-schedule-pdf.sock"),
                     Path(values["backup_dir"]) if values.get("backup_dir") else None,seconds,contact,
                     frozenset(allowed) if allowed is not None else None,proxy,
-                    pilot_username.casefold() if pilot_username else None)
+                    pilot_username.casefold() if pilot_username else None, pdf_mode)
 
 
 @contextmanager
@@ -88,16 +92,17 @@ async def async_main(args,settings):
         db = Database()
         await db.open(settings.database)
         try:
-            refresh = Refresh(db,settings.pdf_socket)
+            refresh = Refresh(db,settings.pdf_socket,settings.pdf_mode)
+            if args.command=="accept" and args.source=="exam" and settings.pdf_mode=="links":
+                raise ValueError("exam accept requires guarded PDF import")
             now = datetime.now(MOSCOW)
             if args.command=="accept" and args.source=="exam":
-                await refresh.session(now,(args.feed,args.hash))
+                results = await refresh.session(now,(args.feed,args.hash))
             else:
-                await refresh.api(now,(args.feed,args.hash) if args.command=="accept" else None)
+                results = await refresh.api(now,(args.feed,args.hash) if args.command=="accept" else None)
                 if args.command=="refresh":
                     await refresh.session(now)
-            if args.command=="accept" and await db("scalar","SELECT pending_hash FROM feeds WHERE id=?",
-                                                  (args.feed,)) is not None:
+            if args.command=="accept" and (args.feed,"promoted") not in results:
                 raise RuntimeError("candidate not accepted")
         finally:
             await db.close()
@@ -136,7 +141,7 @@ def main():
                         with store.transaction():
                             store.db.execute("DELETE FROM users")
                             store.db.execute("DELETE FROM applied")
-                            store.db.execute("DELETE FROM service_state WHERE key='pilot_uid'")
+                            store.retire_pilot()
                     elif args.command=="status":
                         print(json.dumps(store.rows("""SELECT id,course,source,scope,status,checked_at,
                             pending_hash,pending_since FROM feeds ORDER BY id"""),ensure_ascii=False))

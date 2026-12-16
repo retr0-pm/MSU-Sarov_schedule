@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from . import diff
-from .model import MOSCOW
+from .model import MOSCOW, key
 from .presentation import changes_message
 
 JOIN = """SELECT o.*,c.gid,c.delta,c.created,c.before_snap,c.after_snap,s.feed,
@@ -55,6 +55,64 @@ def net_changes(projected):
     return [(left,right,"ambiguous")] if left or right else []
 
 
+def other_source_changed(store, row, parts, excluded, overrides):
+    """Compare the visible, potentially related cards in other feeds."""
+    events = [event for left, right, _ in parts for event in (*left, *right)]
+    if not events:
+        return False
+    days = json.dumps(sorted({event["day"] for event in events}))
+    # Snapshot order is exact even when several feeds publish in the same second.
+    versions = store.rows("""
+        SELECT h.snap AS current, (SELECT max(s.id) FROM snapshots s
+            WHERE s.feed=h.feed AND s.id<?) AS previous
+        FROM heads h JOIN snapshots s ON s.id=h.snap
+        WHERE h.feed<>? AND h.snap>? AND EXISTS (
+            SELECT 1 FROM coverage c WHERE c.feed=h.feed AND c.gid=?
+            AND c.day IN (SELECT value FROM json_each(?))
+        )
+    """, (row["after_snap"], row["feed"], row["after_snap"], row["gid"], days))
+    session = {"exam", "credit", "consultation"}
+
+    def related(candidate):
+        return any(candidate["subject"] == event["subject"] or
+                   key(candidate["title"]) == key(event["title"]) or
+                   (candidate["kind"] in session and event["kind"] in session
+                    and candidate["day"] == event["day"]
+                    and (candidate["start_min"] is None or event["start_min"] is None
+                         or candidate["start_min"] == event["start_min"]))
+                   for event in events)
+
+    for version in versions:
+        cards = store.rows("""
+            SELECT snap, day, title, kind, start_min, subject, variant, fingerprint
+            FROM events WHERE gid=? AND snap IN (?, ?)
+            AND day IN (SELECT value FROM json_each(?))
+        """, (row["gid"], version["previous"], version["current"], days))
+        counts = {version["previous"]: Counter(), version["current"]: Counter()}
+        for card in cards:
+            if diff.visible(card, excluded, overrides) and related(card):
+                counts[card["snap"]][card["fingerprint"]] += 1
+        if counts[version["previous"]] != counts[version["current"]]:
+            return True
+    return False
+
+
+def same_projection(store, gid, older, newer, excluded, overrides, today):
+    """Prove that a gap in the user's outbox did not affect their future view."""
+    coverage = {older: set(), newer: set()}
+    counts = {older: Counter(), newer: Counter()}
+    for row in store.rows("SELECT snap,day FROM coverage WHERE gid=? AND snap IN (?,?) AND day>=?",
+                          (gid,older,newer,today)):
+        coverage[row["snap"]].add(row["day"])
+    if not coverage[older] or coverage[older] != coverage[newer]:
+        return False
+    for row in store.rows("""SELECT snap,subject,variant,fingerprint FROM events
+                            WHERE gid=? AND snap IN (?,?) AND day>=?""", (gid,older,newer,today)):
+        if diff.visible(row, excluded, overrides):
+            counts[row["snap"]][row["fingerprint"]] += 1
+    return counts[older] == counts[newer]
+
+
 def claim(store,now,inflight=()):
     with store.transaction():
         if (store.scalar("SELECT value FROM service_state WHERE key='pause_until'") or 0)>now:
@@ -82,11 +140,17 @@ def claim(store,now,inflight=()):
         chain = store.rows(JOIN+""" WHERE o.uid=? AND o.rev=? AND s.feed=? AND c.before_snap>=?
                          AND o.state IN ('ready','retry') ORDER BY c.after_snap""",
                            (uid,first["rev"],first["feed"],first["before_snap"]))
-        # Use the uninterrupted tail ending at the current head.
+        excluded, overrides = store.rules(uid)
+        cutoff = datetime.fromtimestamp(now, MOSCOW)
+        today = cutoff.date().isoformat()
+        # A gap is safe only when that group's effective projection is unchanged.
         tail = []
         expected = first["head"]
         for row in reversed(chain):
-            if row["after_snap"] != expected or row["created"]<now-86400:
+            if row["created"] < now - 86400:
+                break
+            if row["after_snap"] != expected and not same_projection(
+                    store, row["gid"], row["after_snap"], expected, excluded, overrides, today):
                 break
             tail.append(row)
             expected = row["before_snap"]
@@ -106,19 +170,15 @@ def claim(store,now,inflight=()):
         if any(row["attempt"]>=8 for row in tail):
             mark(tail,"dead")
             return None
-        excluded,overrides = store.rules(uid)
         projected = []
         for row in tail:
             delta, duplicates = json.loads(row["delta"])
-            days = {e["day"] for change in delta for side in ("before","after") for e in change[side]}
-            if days and store.scalar("""SELECT 1 FROM coverage cc JOIN heads hh ON hh.snap=cc.snap
-                JOIN snapshots ss ON ss.id=cc.snap WHERE cc.gid=? AND ss.feed<>? AND ss.verified_at>?
-                AND cc.day IN (SELECT value FROM json_each(?)) LIMIT 1""",
-                (row["gid"],row["feed"],row["created"],json.dumps(sorted(days)))):
+            parts = diff.personal(delta, excluded, overrides, duplicates)
+            if other_source_changed(store, row, parts, excluded, overrides):
                 mark(tail,"obsolete")
                 return None
-            projected.append(diff.personal(delta,excluded,overrides,duplicates,datetime.fromtimestamp(now,MOSCOW)))
-        parts = net_changes(projected)
+            projected.append(parts)
+        parts = list(diff.future_parts(net_changes(projected), cutoff))
         if not parts:
             mark(tail,"obsolete")
             return None
@@ -133,7 +193,7 @@ def complete(store,job,outcome,now):
     with store.transaction():
         code = outcome.code
         states = {"ok":"sent","connect":"retry","rate_limited":"retry","forbidden":"dead",
-                  "bad_request":"dead","auth":"dead","unknown":"unknown"}
+                  "bad_request":"dead","auth":"dead","unknown":"unknown","obsolete":"obsolete"}
         delay = 0
         if code=="rate_limited":
             delay = max(1,outcome.retry_after)+random.randint(0,2)

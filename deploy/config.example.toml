@@ -3,6 +3,8 @@ contact = "Замените на контакт оператора"
 database = "/var/lib/msu-schedule/schedule.sqlite3"
 health = "/run/msu-schedule/health.json"
 pdf_socket = "/run/msu-schedule-pdf.sock"
+# "links" keeps the official links. "guarded" also imports PDF after host validation.
+pdf_mode = "links"
 refresh_seconds = 3600
 # Optional short-lived local staging. Export encrypted copies to a separate medium.
 # backup_dir = "/var/lib/msu-schedule/backups"

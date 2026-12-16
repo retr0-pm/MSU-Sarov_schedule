@@ -8,9 +8,10 @@ import struct
 import sys
 from datetime import date, timedelta
 from html.parser import HTMLParser
+from pathlib import Path
 from urllib.parse import urljoin
 
-from .model import Group, InvalidSource, Segment, Term, clean, minute
+from .model import InvalidSource, Segment, clean, minute
 from .source import EXAMS, check_url, make_draft
 
 
@@ -180,8 +181,22 @@ def parse_pages(pages, course, groups, terms, body, document_url=None):
     marker = hashlib.sha256(body).hexdigest()
     coverage = {(first+timedelta(days=n)).isoformat():marker for n in range((last-first).days+1)}
     return Segment(course,term,marker,tuple(sorted(used,key=lambda g:g.prefix)),
-                   coverage,tuple(events),"exam",season+":"+program)
+                   coverage,tuple(events),"exam",season+":"+program,document_url)
+
+
+def worker_is_limited(cgroup=Path("/proc/self/cgroup"), root=Path("/sys/fs/cgroup")):
+    """Verify the worker's own effective cgroup v2 setting before reading a document."""
+    try:
+        group = next(line[3:] for line in cgroup.read_text().splitlines() if line.startswith("0::/"))
+        member = root / group.lstrip("/")
+        if member == root:
+            return False
+        return 0 < int((member / "memory.max").read_text()) <= 128 * 1024**2
+    except (OSError, ValueError, StopIteration):
+        return False
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--require-memory-limit"] and not worker_is_limited():
+        sys.exit("PDF worker refused: cgroup memory.max missing or above 128 MiB")
     worker()

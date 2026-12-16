@@ -23,6 +23,7 @@ async def main():
         samples, attempts, accepted = [], [], set()
 
         async def send(uid, body):
+            assert await db("delivery_profile", uid)
             attempts.append(clock())
             if len(attempts) == 1:
                 return Outcome("rate_limited", 3)

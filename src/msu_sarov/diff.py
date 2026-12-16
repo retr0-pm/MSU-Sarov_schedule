@@ -186,13 +186,25 @@ def visible(event, excluded, overrides):
     return overrides.get(event["variant"], event["subject"] not in excluded)
 
 
-def personal(delta, excluded, overrides, duplicates=(), now=None):
+def personal(delta, excluded, overrides, duplicates=()):
     """Project a global plan without strengthening a match after filtering."""
     output = []
     for change in delta:
         left,right = ([e for e in change[side] if visible(e,excluded,overrides)
-                       and e["fingerprint"] not in duplicates and (now is None or future(e,now))]
+                       and e["fingerprint"] not in duplicates]
                       for side in ("before","after"))
         if Counter(e["fingerprint"] for e in left) != Counter(e["fingerprint"] for e in right):
             output.append((left,right,change["confidence"]))
     return output
+
+
+def future_parts(parts, now):
+    """Apply the delivery cutoff after projecting and coalescing the change."""
+    for left, right, confidence in parts:
+        current_left = [event for event in left if future(event, now)]
+        current_right = [event for event in right if future(event, now)]
+        # An elapsed replacement cannot turn a queued update into a removal.
+        if current_left and len(current_right) != len(right):
+            continue
+        if current_left or current_right:
+            yield current_left, current_right, confidence

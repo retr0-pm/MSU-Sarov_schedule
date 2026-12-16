@@ -109,6 +109,7 @@ class Segment:
     events: tuple[Draft, ...]
     source: str = "api"
     scope: str = ""
+    document_url: str | None = None
 
 
 def future(event, now: datetime) -> bool:

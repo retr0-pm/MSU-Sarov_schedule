@@ -8,7 +8,7 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import unquote, urlsplit
 
 import requests
 
@@ -23,9 +23,10 @@ API = HOST + "/api/public/schedule"
 KINDS = {
     "лекция": "lecture", "семинар": "seminar", "практика": "practice",
     "практическое занятие": "practice", "лабораторная": "lab", "лабораторная работа": "lab",
-    "зачет": "credit", "экзамен": "exam", "спецсеминар": "seminar", "спецкурс": "class",
+    "зачет": "credit", "экзамен": "exam", "консультация": "consultation", "спецсеминар": "seminar", "спецкурс": "class",
 }
 TIME = re.compile(r"(начало|окончание)(?:\s*:\s*|\s+в\s+)(\d{1,2}:\d\d)", re.I)
+FAMILIES = {"спецсеминар": "special_seminar", "спецкурс": "special_course"}
 COMBINED = {"научно-исследовательская работа внииэф", "нир: внииэф"}
 
 
@@ -227,8 +228,10 @@ def subject(title, course, kind, notice=False):
 
 
 def make_draft(prefix, day, number, start, end, title, teacher, room, note, online,
-               label, is_note, external, locator, raw, course, kind="class"):
+               label, is_note, external, locator, raw, course, kind="class", declared_family=None):
     family, title_key, kind = subject(title, course, kind, is_note)
+    if family == "regular" and declared_family and not is_note:
+        family = declared_family
     team = teachers(teacher)
     branch = [key(label)]
     if family == "regular":
@@ -247,10 +250,20 @@ def expand(row, day, index, course, explicit_research):
     note = boolean(row, "is_note")
     external = str(integer(row["source_id"])) if row.get("source_id") is not None else None
     segments = [part.strip() for part in public_details.split(";") if part.strip()]
+    # Split a comma only between a complete time directive and a known class type.
+    # Free text and comma-separated names retain their original meaning.
+    fields = []
+    for part in segments:
+        left, comma, right = part.partition(",")
+        if comma and TIME.fullmatch(left.strip()) and key(right) in KINDS:
+            fields.extend((left.strip(), right.strip()))
+        else:
+            fields.append(part)
     overrides = {}
     kinds = set()
+    families = set()
     remaining = []
-    for part in segments:
+    for part in fields:
         match = TIME.fullmatch(part)
         if match:
             name, value = match[1].casefold(), minute(match[2])
@@ -258,11 +271,15 @@ def expand(row, day, index, course, explicit_research):
                 raise InvalidSource("conflicting_times")
             overrides[name] = value
         elif key(part) in KINDS:
-            kinds.add(KINDS[key(part)])
+            tag = key(part)
+            kinds.add(KINDS[tag])
+            if tag in FAMILIES:
+                families.add(FAMILIES[tag])
         else:
             remaining.append(part)
-    if len(kinds) > 1:
+    if len(kinds) > 1 or len(families) > 1:
         remaining = segments[:]
+    declared_family = next(iter(families)) if len(families) == 1 and len(kinds) == 1 else None
     kind = next(iter(kinds)) if len(kinds) == 1 else "class"
     start, end = overrides.get("начало", start), overrides.get("окончание", end)
     if note:
@@ -291,12 +308,14 @@ def expand(row, day, index, course, explicit_research):
                     string(c, "room"), "онлайн" if c["online"] else ""))) for l,c in zip(labels,children))
         yield make_draft(prefix, day, number, start, end, title or "Пара с подгруппами", "", "",
                          f"Уточните распределение: {details}; {public_details}", False, "",
-                         note, external, f"{day}:{index}:uncertain", row, course, kind)
+                         note, external, f"{day}:{index}:uncertain", row, course, kind, declared_family)
         return
     companion = False
     if not children and not note and not overrides and not explicit_research:
         parts = [part for part in remaining if key(part) in COMBINED]
         family = subject(title, course, kind)[0]
+        if family == "regular" and declared_family:
+            family = declared_family
         if family == "special_course" and len(parts) == 1 and not any(
                 "нир" in key(p) or "практик" in key(p) or "исследовательск" in key(p)
                 for p in remaining if p != parts[0]):
@@ -314,7 +333,7 @@ def expand(row, day, index, course, explicit_research):
             notes.append("Уточните время")
         yield make_draft(prefix, day, number, start, end, string(item, "title"), string(item, "teacher"),
                          string(item, "room"), "; ".join(notes), item["online"],
-                         labels[n] if labels else "", note, external, f"{day}:{index}:{n}", row, course, kind)
+                         labels[n] if labels else "", note, external, f"{day}:{index}:{n}", row, course, kind, declared_family)
     if companion:
         yield make_draft(prefix, day, number, start, end, "Научно-исследовательская работа", "",
                          "ВНИИЭФ", "По примечанию источника", False, "", False,
@@ -364,7 +383,11 @@ def validate_day(row, course, day):
                 raise InvalidSource("projection")
             signature = canonical({**{k:v for k,v in entry.items() if k != "group"}, "groups": sorted(shared)})
             projections[signature][group] += 1
-            if subject(string(entry,"title"),course,"class")[0] == "research":
+            children = entry["subgroups"]
+            if not isinstance(children, list) or len(children) > 16:
+                raise InvalidSource("subgroups")
+            if any(subject(string(item,"title"),course,"class")[0] == "research"
+                   for item in (entry, *children)):
                 research.add((group,slot(entry["slot"])[0]))
         for sig, counts in projections.items():
             if set(counts) != set(json.loads(sig)["groups"]) or len(set(counts.values())) > 1:

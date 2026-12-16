@@ -3,23 +3,28 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import random
 import re
 import shutil
 import sqlite3
+import stat
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime,timedelta
-from pathlib import Path
 
 from . import exams
-from .bot import Controller,Screens
+from .bot import Controller,Screens,revision
 from .delivery import Outcome,deliver
 from .model import Group,InvalidSource,MOSCOW,Term
 from .source import Client,EXAMS,SCHEDULE,SourceUnavailable,collect,discover
-from .store import Store
+from .store import BackupError, Store
 
 LOG = logging.getLogger(__name__)
+MIN_FREE_BYTES = 256 * 1024**2
+BACKUP_RETENTION = 7 * 86400
+BACKUP_NAME = re.compile(r"(?:migration-)?\d{4}-\d{2}-\d{2}(?:-[a-zA-Z0-9_-]+)?\.sqlite3")
+BACKUP_TEMP = re.compile(r"\.msu-backup-[a-z0-9_]{8}\.tmp(?:-(?:journal|wal|shm))?")
 
 
 class Database:
@@ -46,7 +51,7 @@ class Database:
 
 
 class Refresh:
-    def __init__(self,db,pdf_socket):
+    def __init__(self,db,pdf_socket,pdf_mode="links",heartbeat=None):
         self.db = db
         self.client = Client()
         self.status = {}
@@ -54,10 +59,15 @@ class Refresh:
         self.discovery_at = 0.0
         self.exam_at = 0.0
         self.pdf_socket = pdf_socket
+        self.pdf_mode = pdf_mode
+        self.pdf_links = {}
+        self.exam_discovery_checked_at = None
         self.lock = asyncio.Lock()
+        self.heartbeat = {} if heartbeat is None else heartbeat
 
     async def api(self,now,accept=None):
         monday = now.date()-timedelta(days=now.weekday())
+        applied = []
         async with self.lock:
             if time.monotonic()>=self.discovery_at:
                 try:
@@ -69,6 +79,9 @@ class Refresh:
                     self.courses = self.courses or tuple(r["id"] for r in previous) or (1,2)
                     self.discovery_at = time.monotonic()+3600
                     LOG.warning("discovery_failed")
+            attempts = self.heartbeat.setdefault("api_courses", {})
+            for course in attempts.keys() - set(self.courses):
+                del attempts[course]
             for course in self.courses:
                 try:
                     segments,status = await asyncio.to_thread(collect,self.client,course,monday)
@@ -80,12 +93,21 @@ class Refresh:
                         if period[0]==course:
                             del self.status[period]
                     self.status.update({(course,day):state for day,state in status.items()})
-                    LOG.info("course=%d states=%s",course,[s for _,s in results])
+                    applied.extend(results)
+                    states = [state for _, state in results]
+                    if accept is None:
+                        attempts[course] = [states or ["unpublished"], int(time.time())]
+                    LOG.info("course=%d states=%s",course,states)
                 except (InvalidSource,SourceUnavailable,UnicodeError):
                     await self.db("state",course,"api","error",int(now.timestamp()))
+                    if accept is None:
+                        self.status[(course,None)] = "error"
+                        attempts[course] = [["error"], int(time.time())]
                     LOG.warning("course=%d refresh_rejected",course)
+        return applied
 
     async def session(self,now,accept=None):
+        applied = []
         async with self.lock:
             seconds = int(now.timestamp())
             seen = {}
@@ -93,9 +115,20 @@ class Refresh:
             try:
                 html = await asyncio.to_thread(self.client.get,EXAMS,"html")
                 links = exams.discover_exams(html)
+                self.pdf_links.clear()
+                for course, url in links[:20]:
+                    self.pdf_links.setdefault(course, []).append(url)
+                self.exam_discovery_checked_at = seconds
+                self.heartbeat["exam_discovery_failed"] = False
             except (InvalidSource,SourceUnavailable,UnicodeError):
                 links = []
+                self.heartbeat["exam_discovery_failed"] = True
                 LOG.warning("exam_discovery_failed")
+            if self.pdf_mode == "links":
+                for course in courses:
+                    state = "error" if self.heartbeat["exam_discovery_failed"] else "links_only"
+                    await self.db("state", course["id"], "exam", state, seconds)
+                return applied
             feed_counts = {}
             for course,url in links[:20]:
                 try:
@@ -119,6 +152,7 @@ class Refresh:
                     continue
                 try:
                     feed,status = await self.db("publish",segments[0],now,accept)
+                    applied.append((feed,status))
                     seen.setdefault(scope[0],[]).append(feed)
                     LOG.info("course=%d exam_state=%s",scope[0],status)
                 except InvalidSource:
@@ -126,6 +160,7 @@ class Refresh:
             if accept is None:
                 for course in courses:
                     await self.db("state",course["id"],"exam","error",seconds,seen.get(course["id"],[]))
+        return applied
 
     async def scheduled(self,settings,write_allowed,heartbeat):
         attempted = await self.db("scalar","SELECT max(attempted_at) FROM feeds WHERE source='api'")
@@ -136,18 +171,25 @@ class Refresh:
             if write_allowed():
                 if time.monotonic()>=api_at:
                     await self.api(datetime.now(MOSCOW))
+                    heartbeat["refresh_loop"] = int(time.time())
                     api_at = time.monotonic()+settings.refresh_seconds+random.uniform(0,180)
                 if time.monotonic()>=self.exam_at:
                     await self.session(datetime.now(MOSCOW))
+                    heartbeat["exam_discovery_checked_at"] = self.exam_discovery_checked_at
                     self.exam_at = time.monotonic()+86400
                 if time.monotonic()>=maintenance_at:
-                    await self.rotate_backup(settings)
+                    try:
+                        heartbeat["backup_at"] = await self.rotate_backup(settings)
+                        heartbeat["backup_failed"] = False
+                    except (BackupError, OSError):
+                        heartbeat["backup_failed"] = True
+                        LOG.warning("backup_failed")
                     await self.db("cleanup",int(time.time()))
                     maintenance_at = time.monotonic()+3600
                 next_due = min(api_at,self.exam_at,maintenance_at)
                 delay = min(60,max(1,next_due-time.monotonic()))
             else:
-                if shutil.disk_usage(settings.database.parent).free >= 256*1024**2:
+                if shutil.disk_usage(settings.database.parent).free >= MIN_FREE_BYTES:
                     await self.db("cleanup",int(time.time()))
                 delay = 60
             heartbeat["refresh_loop"] = int(time.time())
@@ -158,13 +200,34 @@ class Refresh:
             return
         directory = settings.backup_dir
         directory.mkdir(mode=0o700,parents=True,exist_ok=True)
-        path = directory / (datetime.now(MOSCOW).date().isoformat()+".sqlite3")
-        if not path.exists():
-            await self.db("backup",path)
-        expiry = time.time()-604800
-        for backup in directory.glob("????-??-??.sqlite3"):
-            if backup.stat().st_mtime<expiry:
-                backup.unlink()
+        with_backup = directory / (datetime.now(MOSCOW).date().isoformat()+".sqlite3")
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            owner = os.geteuid()
+            directory_stat = os.fstat(fd)
+            if directory_stat.st_uid != owner or directory_stat.st_mode & 0o077:
+                raise BackupError("backup directory must be private")
+            try:
+                entry = os.stat(with_backup.name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                await self.db("backup", with_backup)
+                entry = os.stat(with_backup.name, dir_fd=fd, follow_symlinks=False)
+            if not stat.S_ISREG(entry.st_mode) or entry.st_uid != owner or entry.st_nlink != 1 or entry.st_mode & 0o077:
+                raise BackupError("daily backup must be a private regular file")
+            await self.db("verify_backup", with_backup)
+            now = time.time()
+            for name in os.listdir(fd):
+                if not (BACKUP_NAME.fullmatch(name) or BACKUP_TEMP.fullmatch(name)):
+                    continue
+                old = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISREG(old.st_mode) or old.st_uid != owner or old.st_nlink != 1:
+                    continue
+                ttl = 86400 if BACKUP_TEMP.fullmatch(name) else BACKUP_RETENTION
+                if now - old.st_mtime >= ttl:
+                    os.unlink(name, dir_fd=fd)
+            return int(entry.st_mtime)
+        finally:
+            os.close(fd)
 
 
 def write_health(path,payload):
@@ -173,13 +236,15 @@ def write_health(path,payload):
     tmp.replace(path)
 
 
-async def health(db,path,heartbeat,write_allowed):
+async def health(db,settings,heartbeat,write_allowed):
     while True:
         feeds = await db("rows","SELECT course,source,status,checked_at,attempted_at FROM feeds")
         queue = await db("rows","SELECT state,count(*) AS n,min(updated) AS oldest FROM outbox GROUP BY state")
         payload = dict(heartbeat,now=int(time.time()),feeds=feeds,queue=queue,
-                       allow_writes=write_allowed(),free=shutil.disk_usage(path.parent).free)
-        write_health(path,payload)
+                       allow_writes=write_allowed(),free=shutil.disk_usage(settings.database.parent).free,
+                       backup_enabled=settings.backup_dir is not None, api_interval=settings.refresh_seconds,
+                       pdf_mode=settings.pdf_mode)
+        write_health(settings.health,payload)
         await asyncio.sleep(60)
 
 
@@ -203,11 +268,12 @@ async def telegram_worker(db,refresh,settings,token,write_allowed,heartbeat):
             return Outcome("bad_request")
         from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
         controller = ui
-        nonce = controller.buttons.add(uid,(("week",0,0),),None)
+        profile = await db("delivery_profile", uid)
+        if profile is None or not write_allowed():
+            return Outcome("obsolete")
+        nonce = controller.buttons.add(uid, (("week", 0, 0),), revision(profile))
+        entry = controller.buttons.screens[nonce]
         try:
-            profile = await db("profile",uid)
-            from .bot import revision
-            controller.buttons.screens[nonce].expected = revision(profile)
             message = await bot.send_message(uid,body,parse_mode=ParseMode.HTML,reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton("Открыть неделю",callback_data=f"v1.{nonce}.0")]]),
                 link_preview_options=LinkPreviewOptions(is_disabled=True))
@@ -226,10 +292,10 @@ async def telegram_worker(db,refresh,settings,token,write_allowed,heartbeat):
             return Outcome("unknown")
         except TelegramError:
             return Outcome("unknown")
-        controller.buttons.screens[nonce].message_id = message.message_id
+        entry.message_id = message.message_id
         return Outcome("ok",message_id=message.message_id)
 
-    ui = Controller(bot,Screens(db,refresh.status,settings.contact),write_allowed,
+    ui = Controller(bot,Screens(db,refresh.status,settings.contact,getattr(refresh,"pdf_links",None)),write_allowed,
                     settings.allowed_user_ids,settings.pilot_username)
     while True:
         try:
@@ -285,16 +351,16 @@ async def telegram_worker(db,refresh,settings,token,write_allowed,heartbeat):
 async def run(settings,token,stop):
     db = Database()
     await db.open(settings.database)
-    refresh = Refresh(db,settings.pdf_socket)
     heartbeat = {"started":int(time.time())}
+    refresh = Refresh(db,settings.pdf_socket,settings.pdf_mode,heartbeat)
 
     def write_allowed():
         return (datetime.now(MOSCOW).year>=2026 and
-                shutil.disk_usage(settings.database.parent).free>=256*1024**2 and
+                shutil.disk_usage(settings.database.parent).free>=MIN_FREE_BYTES and
                 (not settings.database.exists() or settings.database.stat().st_size<512*1024**2))
 
     tasks = [asyncio.create_task(task) for task in (
-        health(db,settings.health,heartbeat,write_allowed),
+        health(db,settings,heartbeat,write_allowed),
         refresh.scheduled(settings,write_allowed,heartbeat),
         telegram_worker(db,refresh,settings,token,write_allowed,heartbeat),
         stop.wait(),
