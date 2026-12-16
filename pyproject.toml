@@ -7,7 +7,7 @@ name = "msu-sarov-schedule"
 version = "0.1.0"
 description = "Персональное расписание МГУ в Сарове"
 requires-python = ">=3.11"
-dependencies = ["python-telegram-bot==22.8", "requests>=2.32.4,<3"]
+dependencies = ["python-telegram-bot==22.8", "requests>=2.32.4,<3", "Pillow==13.0.0"]
 
 [project.optional-dependencies]
 pdf = ["pdfplumber>=0.11.9,<0.12"]

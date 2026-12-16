@@ -215,7 +215,7 @@ class Independent(unittest.IsolatedAsyncioTestCase):
         self.store.backup(baseline)
         self.store.close()
         with closing(Store(self.store.path)) as upgraded:
-            self.assertEqual(upgraded.scalar("PRAGMA user_version"), 3)
+            self.assertEqual(upgraded.scalar("PRAGMA user_version"), 4)
             self.assertEqual(upgraded.scalar("SELECT state FROM outbox"), "obsolete")
             self.assertEqual(upgraded.profile(1)["display_mode"], "detailed")
             upgraded.check(thorough=True)

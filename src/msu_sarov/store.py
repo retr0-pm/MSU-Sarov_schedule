@@ -55,7 +55,7 @@ class Store:
         self.db.executescript("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; "
                               "PRAGMA busy_timeout=5000; PRAGMA cache_size=-4096;")
         version = self.scalar("PRAGMA user_version")
-        migrations = ("001.sql","002.sql","003.sql")
+        migrations = ("001.sql","002.sql","003.sql","004.sql")
         if version > len(migrations):
             raise RuntimeError("unsupported schema version")
         directory = Path(__file__).with_name("migrations")
@@ -172,6 +172,13 @@ class Store:
         row["fingerprint"] = diff.fingerprint(row)
         return row
 
+    def _layout(self, snap, segment):
+        if segment.source == "api" and segment.slots:
+            layout = canonical({"slots": segment.slots, "order": segment.column_order,
+                                "departments": {g.prefix: g.department for g in segment.groups}})
+            self.db.execute("""INSERT INTO sheet_layout VALUES(?,?) ON CONFLICT(snap)
+                DO UPDATE SET layout=excluded.layout WHERE layout<>excluded.layout""", (snap, layout))
+
     def _publish(self, segment, now, accept=None):
         seconds = int(now.timestamp())
         self.db.execute("INSERT OR IGNORE INTO courses VALUES(?,?)",(segment.course,seconds))
@@ -215,6 +222,7 @@ class Store:
         if head and not parser_changed and value == head[0]["semantic_hash"]:
             self.db.execute("ROLLBACK TO candidate")
             self.db.execute("RELEASE candidate")
+            self._layout(old_id, segment)
             if segment.document_url is not None:
                 self.db.execute("UPDATE feeds SET document_url=? WHERE id=?",(segment.document_url,feed))
             self.status(feed,"ok",seconds)
@@ -253,6 +261,7 @@ class Store:
         self.db.execute("RELEASE candidate")
         snap = self.db.execute("""INSERT INTO snapshots(feed,verified_at,semantic_hash,marker,parser_rev)
           VALUES(?,?,?,?,?)""",(feed,seconds,value,segment.marker,parser_rev)).lastrowid
+        self._layout(snap, segment)
         self.db.executemany("INSERT INTO coverage VALUES(?,?,?,?,?,?,?)",
                             ((snap,feed,segment.course,segment.term.year,gid,day,h)
                              for gid in groups.values() for day,h in segment.days.items()))
@@ -394,12 +403,15 @@ class Store:
         profile = self.profile(uid)
         if profile is None:
             raise Stale()
-        excluded,overrides = self.rules(uid)
+        return profile, *self._events(profile["gid"], lo, hi, exams, self.rules(uid))
+
+    def _events(self, gid, lo, hi, exams, rules):
+        excluded,overrides = rules
         sql = " WHERE e.gid=? AND e.day BETWEEN ? AND ?"
         if exams:
             sql += " AND (f.source='exam' OR e.kind IN ('exam','credit','consultation'))"
         rows = self.rows(VE+sql+" ORDER BY e.day,e.start_min IS NULL,e.start_min,e.eid",
-                         (profile["gid"],lo,hi))
+                         (gid,lo,hi))
         visible,counts = [],Counter()
         for row in rows:
             counts[row["day"]] += 1
@@ -416,8 +428,38 @@ class Store:
             result.append(row)
         coverage = self.rows("""SELECT c.day,f.source,f.status,f.checked_at FROM coverage c JOIN heads h
             ON h.snap=c.snap JOIN feeds f ON f.id=h.feed WHERE c.gid=? AND c.day BETWEEN ? AND ?""",
-                             (profile["gid"],lo,hi))
-        return profile,result,counts,coverage
+                             (gid,lo,hi))
+        return result,counts,coverage
+
+    def sheet(self, uid, lo, hi, exams, course):
+        """One serialized read. Only use peers from the selected course and academic year."""
+        profile = self.profile(uid)
+        if not profile or profile["display_mode"] != "table":
+            raise Stale()
+        groups = self.rows("""SELECT DISTINCT g.id,g.prefix,g.name,g.department FROM cohorts g
+            JOIN coverage c ON c.gid=g.id JOIN heads h USING(snap) JOIN feeds f ON f.id=h.feed
+            WHERE g.course=? AND g.year=? AND (g.id=? OR (? AND f.source='api'))
+            AND (g.id=? OR ? OR c.day BETWEEN ? AND ?) ORDER BY g.id""",
+            (profile["course"],profile["year"],profile["gid"],course,profile["gid"],exams,lo,hi))
+        if not groups or not any(g["id"] == profile["gid"] for g in groups):
+            raise Stale()
+        raw = self.scalar("""SELECT layout FROM sheet_layout l JOIN heads h USING(snap)
+            JOIN coverage c USING(snap) WHERE c.gid=? ORDER BY c.day=? DESC,c.day DESC LIMIT 1""",
+            (profile["gid"],lo))
+        layout = json.loads(raw) if raw else {}
+        order = layout.get("order", ["ВМ","СКТ","ТФ","ЯФФ","ЛНОФ","ЭЭП"])
+        for g in groups:
+            g["department"] = layout.get("departments",{}).get(g["prefix"],g["department"])
+        groups.sort(key=lambda g: order.index(g["prefix"]) if g["prefix"] in order else len(order))
+        columns, coverage, documents = [], [], []
+        rules = (set(), {}) if course else self.rules(uid)
+        for g in groups:
+            events, counts, checks = self._events(g["id"],lo,hi,exams,rules)
+            columns.append((g,events,sum(counts.values())))
+            coverage.extend(checks)
+            if exams:
+                documents.extend(self.exam_documents(g["id"],lo,hi))
+        return profile,columns,layout.get("slots"),coverage,documents
 
     def exam_documents(self,gid,lo,hi):
         return self.rows("""SELECT DISTINCT f.scope, coalesce(f.document_url,json_extract(e.raw_json,'$.document')) AS url
@@ -466,7 +508,7 @@ class Store:
                     self.retire_pilot()
                 return True
             elif operation == "format":
-                if value not in ("compact","detailed"):
+                if value not in ("compact","detailed","table"):
                     raise Stale()
                 self.db.execute("UPDATE users SET display_mode=?,touched=? WHERE uid=?",(value,now,uid))
                 # Presentation preferences do not invalidate subscription revisions.

@@ -345,6 +345,7 @@ async def telegram_worker(db,refresh,settings,token,write_allowed,heartbeat):
     finally:
         worker.cancel()
         await asyncio.gather(worker,return_exceptions=True)
+        await ui.close()
         await bot.shutdown()
 
 
