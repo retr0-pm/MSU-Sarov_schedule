@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import secrets
@@ -18,6 +19,8 @@ from .presentation import (
 )
 from .source import EXAMS, SCHEDULE, check_url
 from .store import Stale
+from .sheets import sheet_data
+from .table_cache import RenderError, TableCache
 
 LOGGER = logging.getLogger(__name__)
 CATEGORIES = {"special_seminar":"Спецсеминары","special_course":"Спецкурсы",
@@ -34,6 +37,8 @@ class Screen:
     text: Rich | str
     buttons: list
     expected: tuple | None = None
+    photo: bytes | None = None
+    filename: str = ""
 
     def __post_init__(self):
         if isinstance(self.text,str):
@@ -116,8 +121,9 @@ class Screens:
     def __init__(self,call,status,contact,pdf_links=None):
         self.call,self.status,self.contact = call,status,contact
         self.pdf_links = {} if pdf_links is None else pdf_links
+        self.cache = TableCache()
 
-    async def open(self,uid,action):
+    async def open(self,uid,action,*,overload=False):
         run = self.call
         profile = await run("profile",uid)
         expected = revision(profile)
@@ -144,7 +150,18 @@ class Screens:
                            [btn("Неделя","week",0,0),btn("🎓 Сессия","exams",0,0)],
                            [btn("Тонкая настройка","filters"),btn("Оформление","format")],
                            [btn("Уведомления","notify"),btn("Профиль","profile")]],expected)
+        if route == "sheet":
+            if overload:
+                return await self.table(uid,today,*args[:3],text_page=0)
+            return await self.table(uid,today,*args)
         if route in ("day","week","exams"):
+            if profile["display_mode"] == "table":
+                anchor = args[0]
+                if isinstance(anchor,str):
+                    selected = anchor
+                else:
+                    selected = (today+timedelta(days=anchor*(7 if route=="week" else 1))).isoformat()
+                return await self.table(uid,today,route,selected,text_page=0 if overload else None)
             return await self.timetable(uid,route,args,today)
         if route in ("filters","category","subject"):
             return await self.filters(uid,route,args,today)
@@ -201,7 +218,8 @@ class Screens:
             rows.append([btn("‹ Меню","home")])
             text = panel("🎛 Оформление",
                          rich(bold("Компактный")," · соседние пары одной дисциплины собраны в карточку."),
-                         rich(bold("Подробный")," · отдельная карточка для каждой пары."))
+                         rich(bold("Подробный")," · отдельная карточка для каждой пары."),
+                         rich(bold("Таблица")," · PNG вашей группы с фильтрами или всего курса без фильтров."))
             return Screen(text,rows,expected)
         if route=="delete":
             return Screen(panel("Удалить профиль?",rich("Группа, фильтры и настройки будут удалены.")),
@@ -302,6 +320,12 @@ class Screens:
             if lo<today+timedelta(days=34):
                 nav.append(btn("День ›","day",(lo+timedelta(days=1)).isoformat(),0))
             rows.append(nav)
+        rows.extend(self.sources(documents,session,profile))
+        rows.append([btn("‹ Меню","home")])
+        return Screen(text,rows,revision(profile))
+
+    def sources(self,documents,session,profile):
+        rows = []
         links = []
         for record in documents:
             if record["url"]:
@@ -322,8 +346,92 @@ class Screens:
                     continue
                 rows.append([(f"📄 PDF курса {i}" if len(listed)>1 else "📄 PDF курса", url)])
         rows.append([("Сайт МГУ",EXAMS if session else SCHEDULE),btn("Исключённые","category","hidden",0)])
-        rows.append([btn("‹ Меню","home")])
-        return Screen(text,rows,revision(profile))
+        return rows
+
+    async def table(self,uid,today,route,day,course=False,page=0,text_page=None):
+        session = route=="exams"
+        selected = date.fromisoformat(day)
+        hi = (selected+timedelta(days=120)).isoformat() if session else day
+        profile,columns,slots,coverage,docs = await self.call("sheet",uid,day,hi,session,course)
+        who = f"{profile['course']} курс · без фильтров" if course else profile["name"]
+        title = "Сессия" if session else f"{WEEKDAYS[selected.weekday()]}, {selected:%d.%m.%Y}"
+        heading = bold(f"{title} · {who}")
+        rows = []
+        def jump(label, target, mode=route):
+            return btn(label,"sheet",mode,target.isoformat(),course)
+        if not session:
+            prev, nxt = selected-timedelta(days=1), selected+timedelta(days=1)
+            nav = []
+            if prev>=today-timedelta(days=14):
+                nav.append(jump("‹ Предыдущий день",prev))
+            if nxt<=today+timedelta(days=34):
+                nav.append(jump("Следующий день ›",nxt))
+            rows.append(nav)
+            if route=="week":
+                monday = selected-timedelta(days=selected.weekday())
+                week = []
+                if monday>today-timedelta(days=14):
+                    week.append(jump("‹ Неделя",max(today-timedelta(days=14),monday-timedelta(days=7))))
+                week.append(jump("Сегодня",today))
+                if monday+timedelta(days=7)<=today+timedelta(days=34):
+                    week.append(jump("Неделя ›",monday+timedelta(days=7)))
+                rows.extend([week,[jump(("·" if n==selected.weekday() else "")+name,monday+timedelta(days=n))
+                        for n,name in enumerate(("Пн","Вт","Ср","Чт","Пт","Сб","Вс"))
+                        if -14 <= (monday-today).days+n <= 34]])
+            else:
+                rows.append([jump("Неделя",selected,"week")])
+        rows.append([btn("Моё расписание" if course else "Общее расписание курса",
+                         "sheet",route,day,not course)])
+        rows.extend(self.sources(docs,session,profile))
+        rows.append([btn("Главное меню","home")])
+        filled = any(events for _,events,_ in columns)
+        verified = any(r["source"]=="api" for r in coverage)
+        expected = revision(profile)
+        footer = freshness(coverage,datetime.now(MOSCOW))
+        if self.status.get((profile["course"],None))=="error":
+            footer = join((italic("🟠 Обновление не удалось. Возможны изменения."),footer))
+        if session:
+            footer = join((italic("Сверяйте даты и время с официальной ведомостью."),footer))
+        if not filled:
+            if any(count for _,_,count in columns):
+                note = "Занятия скрыты вашими фильтрами."
+            elif session:
+                note = "На ближайшие даты сведений о сессии пока нет."
+            elif verified:
+                note = "Пар нет."
+            elif self.status.get((profile["course"],day))=="unpublished":
+                note = "Расписание ещё не опубликовано."
+            else:
+                note = "Расписание на эту дату недоступно."
+            footer = join((italic(note),footer))
+            if session or not verified:
+                return Screen(join((heading,footer)),rows,expected)
+        if text_page is None:
+            try:
+                data = sheet_data(day,columns,slots,session)
+                scope = [profile["course"],"course"] if course else [uid,*expected,profile["course"]]
+                key,png,total = await self.cache.get(scope,data,page)
+            except (RenderError, OSError, TimeoutError, ValueError, KeyError, TypeError):
+                LOGGER.warning("table_render_failed")
+                text_page = 0
+            else:
+                filename = f"schedule-{route}-{day}-{'course' if course else 'group'}-{page+1}.png"
+                if total>1:
+                    rows.insert(0,self.arrows(page,total,1,lambda n:("sheet",route,day,course,n)))
+                    heading = rich(heading, f" · {page+1}/{total}")
+                rows.insert(-2,[btn("Скачать оригинал","download",key,filename,route,day,course,page)])
+                return Screen(join((heading,footer)),rows,expected,png,filename)
+        blocks = []
+        for group,events,_ in columns:
+            days = sorted({e["day"] for e in events})
+            group_label = bold(shorten(group["name"],120)) if course else Rich()
+            items = timetable_blocks(events,days,{},False,session,session)
+            for label,block in items or [(Rich(),italic("Нет занятий"))]:
+                blocks.append((join((group_label,label)),block))
+        title = join((heading,italic("Не удалось создать таблицу. Показываю текст.")))
+        text,index,total = timetable_page(title,blocks,footer,text_page)
+        rows.insert(0,self.arrows(index,total,1,lambda n:("sheet",route,day,course,0,n)))
+        return Screen(text,rows,expected)
 
     async def filters(self,uid,route,args,today):
         profile,events,variants,rules = await self.call("catalog",uid,today.isoformat())
@@ -408,14 +516,59 @@ class Controller:
                 "/tomorrow":("day",1,0),"/week":("week",0,0),"/filters":("filters",),
                 "/settings":("profile",),"/privacy":("privacy",),"/delete":("delete",)}
 
-    def __init__(self,bot,screens,can_write,allowed_user_ids=None,pilot_username=None):
+    def __init__(self,bot,screens,can_write,allowed_user_ids=None,pilot_username=None,*,background=True):
         self.bot,self.screens,self.can_write = bot,screens,can_write
         self.allowed_user_ids = allowed_user_ids
         self.pilot_username = pilot_username
         self.buttons,self.rate = Buttons(),Rate()
+        self.background = background
+        self.jobs = {}
+
+    async def close(self):
+        tasks = list(self.jobs.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks,return_exceptions=True)
+
+    async def show_table(self,uid,action,query):
+        from telegram.error import BadRequest, TelegramError
+        try:
+            if action[0]=="download":
+                _,key,filename,*target = action
+                cached = self.screens.cache.lookup(key)
+                if not cached:
+                    # Reconstruct only the requested page, never substitute newer content.
+                    screen = await self.screens.open(uid,("sheet",*target))
+                    current = await self.screens.call("profile",uid)
+                    cached = self.screens.cache.lookup(key)
+                    if not cached or revision(current)!=screen.expected:
+                        raise Stale()
+                await self.bot.send_document(uid,cached[0],filename=filename,
+                                             disable_content_type_detection=True)
+                return
+            screen = await self.screens.open(uid,action)
+            current = await self.screens.call("profile",uid)
+            if not current or revision(current)!=screen.expected or current["display_mode"]!="table":
+                raise Stale()
+            try:
+                await self.display(uid,screen,query)
+            except BadRequest:
+                if not screen.photo:
+                    raise
+                await self.display(uid,await self.screens.open(uid,action,overload=True),query)
+        except Stale:
+            await self.display(uid,await self.screens.open(uid,("home",)),query)
+        except TelegramError:
+            LOGGER.warning("telegram_table_error")
+
+    def finished(self,uid,task):
+        if self.jobs.get(uid) is task:
+            del self.jobs[uid]
+        if not task.cancelled() and task.exception() is not None:
+            LOGGER.error("table_job_failed type=%s",type(task.exception()).__name__)
 
     async def display(self,uid,screen,query=None):
-        from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, InputMediaPhoto
         from telegram.constants import ParseMode
         from telegram.error import BadRequest
         actions = [action for row in screen.buttons for _,action in row if isinstance(action,tuple)]
@@ -425,10 +578,25 @@ class Controller:
         keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(safe(label),
             **({"callback_data":f"v1.{nonce}.{next(count)}"} if isinstance(action,tuple) else
                {"url":action})) for label,action in row] for row in screen.buttons if row])
+        if screen.photo:
+            options = {"caption":screen.text.clip(1000).html(),"parse_mode":ParseMode.HTML}
+            if query is not None:
+                try:
+                    await query.edit_message_media(
+                        media=InputMediaPhoto(screen.photo,filename=screen.filename,**options),
+                        reply_markup=keyboard)
+                    entry.message_id = query.message.message_id
+                    return
+                except BadRequest:
+                    pass
+            message = await self.bot.send_photo(uid,screen.photo,filename=screen.filename,
+                                                reply_markup=keyboard,**options)
+            entry.message_id = message.message_id
+            return
         kwargs = {"text":screen.text.clip(MESSAGE_BUDGET).html(),"parse_mode":ParseMode.HTML,
                   "reply_markup":keyboard,
                   "link_preview_options":LinkPreviewOptions(is_disabled=True)}
-        if query is not None:
+        if query is not None and not getattr(query.message,"photo",None):
             try:
                 await query.edit_message_text(**kwargs)
                 ident = query.message.message_id
@@ -436,6 +604,11 @@ class Controller:
                 ident = (await self.bot.send_message(uid,**kwargs)).message_id
         else:
             ident = (await self.bot.send_message(uid,**kwargs)).message_id
+            if query is not None:
+                try:
+                    await query.edit_message_reply_markup(reply_markup=None)
+                except BadRequest:
+                    pass
         entry.message_id = ident
 
     async def handle(self,update):
@@ -478,6 +651,8 @@ class Controller:
                     raise Stale()
                 if self.can_write():
                     await self.screens.call("touch", uid, int(time.time()))
+                if uid in self.jobs:
+                    self.jobs[uid].cancel()
                 if action[0]=="edit":
                     if not self.can_write():
                         return await self.display(uid,Screen(panel("Настройки временно недоступны",
@@ -492,12 +667,15 @@ class Controller:
                     if changed and edit[0] not in ("group","format"):
                         screen.text = join((screen.text,italic("Сохранено")), "\n\n")
                     return await self.display(uid,screen,query)
-                self.buttons.invalidate(uid,query.message.message_id)
+                if action[0]!="download":
+                    self.buttons.invalidate(uid,query.message.message_id)
             else:
                 message = update.message
                 if not message or not message.text or len(message.text)>256:
                     return
                 command = message.text.split()[0].split("@")[0]
+                if uid in self.jobs:
+                    self.jobs[uid].cancel()
                 action = self.COMMANDS.get(command,("home",))
                 if self.can_write():
                     await self.screens.call("touch",uid,int(time.time()))
@@ -506,6 +684,19 @@ class Controller:
                         if profile and profile["blocked"]:
                             await self.screens.call("edit",uid,revision(profile),("unblock",None,None),
                                                     update.update_id,int(time.time()))
+            if action[0] in ("sheet","day","week","exams","download"):
+                profile = await self.screens.call("profile",uid)
+                if profile and profile["display_mode"]=="table":
+                    if self.background:
+                        if len(self.jobs)>=6:
+                            if action[0]=="download":
+                                action = ("sheet",*action[3:])
+                            return await self.display(uid,await self.screens.open(uid,action,overload=True),query)
+                        task = asyncio.create_task(self.show_table(uid,action,query))
+                        self.jobs[uid] = task
+                        task.add_done_callback(lambda task:self.finished(uid,task))
+                        return
+                    return await self.show_table(uid,action,query)
             return await self.display(uid,await self.screens.open(uid,action),query)
         except (Stale,BadRequest):
             screen = await self.screens.open(uid,("home",))

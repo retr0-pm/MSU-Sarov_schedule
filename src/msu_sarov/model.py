@@ -110,6 +110,8 @@ class Segment:
     source: str = "api"
     scope: str = ""
     document_url: str | None = None
+    slots: tuple[tuple[int, int, int], ...] = ()
+    column_order: tuple[str, ...] = ()
 
 
 def future(event, now: datetime) -> bool:

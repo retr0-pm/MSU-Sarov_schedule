@@ -435,5 +435,6 @@ def collect(client, course: int, monday: date):
             raise InvalidSource("changed_control")
         segments.append(Segment(course,term,sample["published_at"],rows[0][2],
                                 {r[1]["date"]:day_hash(r[1]) for r in rows},
-                                tuple(e for *_, events in rows for e in events)))
+                                tuple(e for *_, events in rows for e in events),
+                                slots=rows[0][3], column_order=tuple(clean(g["prefix"]) for g in sample["groups"])))
     return segments, status

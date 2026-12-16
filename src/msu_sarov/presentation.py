@@ -17,7 +17,7 @@ MONTH_TITLES = ("Январь","Февраль","Март","Апрель","Ма�
 KINDS = {"exam":"Экзамен","credit":"Зачёт","consultation":"Консультация",
          "seminar":"Семинар","lecture":"Лекция","lab":"Лабораторная","practice":"Практика"}
 SEASONS = {"winter":"Зимняя сессия","summer":"Летняя сессия"}
-RULE_LABELS = {"compact":"Компактный","detailed":"Подробный"}
+RULE_LABELS = {"compact":"Компактный текст","detailed":"Подробный текст","table":"Таблица"}
 MESSAGE_BUDGET = 3600
 
 

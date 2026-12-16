@@ -120,7 +120,7 @@ class TelegramFlow(unittest.IsolatedAsyncioTestCase):
             await controller.handle(update(7,data("‹ Меню"),msgid))
             await controller.handle(update(8,data("Оформление"),msgid))
             test.assertIn("✓ Компактный",str(request.calls[-1][1]["reply_markup"]))
-            await controller.handle(update(9,data("Подробный"),msgid))
+            await controller.handle(update(9,data("Подробный текст"),msgid))
             test.assertEqual(db.profile(123)["display_mode"],"detailed")
             test.assertIn("✓ Подробный",str(request.calls[-1][1]["reply_markup"]))
             test.assertEqual(request.message_id,msgid)
