@@ -6,6 +6,9 @@ pdf_socket = "/run/msu-schedule-pdf.sock"
 # "links" keeps the official links. "guarded" also imports PDF after host validation.
 pdf_mode = "links"
 refresh_seconds = 3600
+# Optional. Pin the verified numeric owner ID in the private config only.
+# Omit to disable activity counting and the private report.
+# stats_admin_id = 123456789
 # Optional short-lived local staging. Export encrypted copies to a separate medium.
 # backup_dir = "/var/lib/msu-schedule/backups"
 

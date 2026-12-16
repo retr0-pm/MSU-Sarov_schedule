@@ -11,7 +11,7 @@ from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
-from . import diff
+from . import activity, diff
 from .model import MOSCOW, InvalidSource, canonical, digest, key, teachers
 from .source import subject
 
@@ -55,7 +55,7 @@ class Store:
         self.db.executescript("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; "
                               "PRAGMA busy_timeout=5000; PRAGMA cache_size=-4096;")
         version = self.scalar("PRAGMA user_version")
-        migrations = ("001.sql","002.sql","003.sql","004.sql")
+        migrations = ("001.sql","002.sql","003.sql","004.sql","005.sql")
         if version > len(migrations):
             raise RuntimeError("unsupported schema version")
         directory = Path(__file__).with_name("migrations")
@@ -383,6 +383,7 @@ class Store:
 
     def profile(self,uid):
         rows = self.rows("""SELECT u.*,c.name,c.course,c.catalog_rev,c.year,
+            coalesce((SELECT choice FROM activity_choices WHERE uid=u.uid),'summary') AS activity,
             EXISTS(SELECT 1 FROM outbox o WHERE o.uid=u.uid AND o.state='unknown') as uncertain
             FROM users u JOIN cohorts c ON c.id=u.gid WHERE uid=?""",(uid,))
         return rows[0] if rows else None
@@ -502,6 +503,16 @@ class Store:
                 self.db.execute("UPDATE users SET gid=?,notify=0 WHERE uid=?",(target,uid))
             elif user is None:
                 raise Stale()
+            elif operation == "activity":
+                if value not in ("summary","awards","off") or user["activity"] != target:
+                    raise Stale()
+                self.db.execute("""INSERT INTO activity_choices VALUES(?,?) ON CONFLICT(uid)
+                    DO UPDATE SET choice=excluded.choice""",(uid,value))
+                if value == "off":
+                    self.db.execute("DELETE FROM activity_days WHERE uid=?",(uid,))
+                elif value == "summary":
+                    self.db.execute("UPDATE activity_days SET score=0 WHERE uid=?",(uid,))
+                return True
             elif operation == "delete":
                 self.db.execute("DELETE FROM users WHERE uid=?",(uid,))
                 if self.scalar("SELECT value FROM service_state WHERE key='pilot_uid'") == uid:
@@ -603,6 +614,7 @@ class Store:
             self._cleanup(now)
 
     def _cleanup(self, now):
+        activity.expire(self,now)
         earliest = self.scalar("""SELECT min(c.after_snap) FROM changes c
             JOIN outbox o ON o.change_id=c.id
             WHERE o.state IN ('ready','retry','leased','sending') AND c.created>=?""", (now-86400,))
